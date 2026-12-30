@@ -1,7 +1,7 @@
 {
   "name": "PWA Viewer",
   "short_name": "PWA Viewer",
-  "description": "Fast, offline-first Progressive Web App gallery for viewing local folders, removable drives, images, animated GIFs, and launching videos externally.",
+  "description": "Fast, offline-first, read-only Progressive Web App gallery for viewing images and animated GIFs across local folders and removable drives.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pwa-viewer-v4';
+const CACHE_NAME = 'pwa-viewer-v5';
 const CORE_ASSETS = [
   './',
   './index.html',

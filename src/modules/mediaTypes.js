@@ -13,19 +13,6 @@ export const IMAGE_EXTENSIONS = new Set([
   'jfif',
 ]);
 
-export const VIDEO_EXTENSIONS = new Set([
-  'mp4',
-  'webm',
-  'mkv',
-  'mov',
-  'avi',
-  'm4v',
-  'ogv',
-  '3gp',
-  'wmv',
-  'flv',
-]);
-
 const MIME_BY_EXT = {
   png: 'image/png',
   jpg: 'image/jpeg',
@@ -39,16 +26,6 @@ const MIME_BY_EXT = {
   ico: 'image/x-icon',
   tif: 'image/tiff',
   tiff: 'image/tiff',
-  mp4: 'video/mp4',
-  webm: 'video/webm',
-  mkv: 'video/x-matroska',
-  mov: 'video/quicktime',
-  avi: 'video/x-msvideo',
-  m4v: 'video/x-m4v',
-  ogv: 'video/ogg',
-  '3gp': 'video/3gpp',
-  wmv: 'video/x-ms-wmv',
-  flv: 'video/x-flv',
 };
 
 export function getExtension(filename = '') {
@@ -64,16 +41,11 @@ export function getMimeType(filename = '', fallback = 'application/octet-stream'
 export function classifyFile(filename = '') {
   const ext = getExtension(filename);
   if (IMAGE_EXTENSIONS.has(ext)) return 'image';
-  if (VIDEO_EXTENSIONS.has(ext)) return 'video';
   return 'unsupported';
 }
 
 export function isImageFile(filename = '') {
   return classifyFile(filename) === 'image';
-}
-
-export function isVideoFile(filename = '') {
-  return classifyFile(filename) === 'video';
 }
 
 export function isAnimatedExtension(filename = '') {
@@ -82,7 +54,7 @@ export function isAnimatedExtension(filename = '') {
 }
 
 export function formatFileSize(bytes) {
-  if (bytes == null || Number.isNaN(bytes)) return '';
+  if (bytes == null || Number.isNaN(bytes) || bytes <= 0) return '';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -93,17 +65,4 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'bas
 
 export function naturalCompare(a, b) {
   return collator.compare(a, b);
-}
-
-export function formatDateShort(ts) {
-  if (!ts) return '';
-  try {
-    return new Intl.DateTimeFormat(undefined, {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-    }).format(new Date(ts));
-  } catch {
-    return '';
-  }
 }

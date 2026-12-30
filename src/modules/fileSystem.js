@@ -5,15 +5,16 @@ import {
   naturalCompare,
 } from './mediaTypes.js';
 import {
+  loadDismissedDemoRoots,
   loadPersistedHandles,
   persistHandleRoot,
   removePersistedHandleRoot,
+  saveDismissedDemoRoots,
 } from './storage.js';
 
 /**
- * Built-in demo library & simulated mounted removable USB drive
- * so users can explore nested folder trees, high-res photos, low-res BMP/PNG,
- * animated GIFs, and external video launching immediately on first run.
+ * Built-in demo library & simulated removable USB drive (images & animated GIFs only).
+ * Users can remove either or both from the sidebar at any time.
  */
 function createDemoRoots() {
   const now = Date.now();
@@ -46,15 +47,6 @@ function createDemoRoots() {
                 height: 480,
                 animated: true,
               },
-              {
-                name: 'ocean-storm-4k.mp4',
-                url: './sample-media/ocean-storm-poster.jpg',
-                posterUrl: './sample-media/ocean-storm-poster.jpg',
-                size: 48240000,
-                lastModified: now - day * 1,
-                duration: '01:42',
-                isDemoVideo: true,
-              },
             ],
           },
         ],
@@ -74,15 +66,6 @@ function createDemoRoots() {
             lastModified: now - day * 4,
             width: 756,
             height: 1344,
-          },
-          {
-            name: 'alpine-timelapse.webm',
-            url: './sample-media/alpine-timelapse-poster.jpg',
-            posterUrl: './sample-media/alpine-timelapse-poster.jpg',
-            size: 31450000,
-            lastModified: now - day * 3,
-            duration: '00:54',
-            isDemoVideo: true,
           },
         ],
       },
@@ -223,15 +206,6 @@ function createDemoRoots() {
         width: 360,
         height: 360,
       },
-      {
-        name: 'alpine-timelapse.mp4',
-        url: './sample-media/alpine-timelapse-poster.jpg',
-        posterUrl: './sample-media/alpine-timelapse-poster.jpg',
-        size: 31450000,
-        lastModified: now - day * 1,
-        duration: '00:54',
-        isDemoVideo: true,
-      },
     ],
   };
 
@@ -261,15 +235,6 @@ function createDemoRoots() {
                 width: 540,
                 height: 720,
                 animated: true,
-              },
-              {
-                name: 'DSCF0422_street_clip.mov',
-                url: './sample-media/ocean-storm-poster.jpg',
-                posterUrl: './sample-media/ocean-storm-poster.jpg',
-                size: 74120000,
-                lastModified: now - day * 10,
-                duration: '02:18',
-                isDemoVideo: true,
               },
             ],
           },
@@ -333,9 +298,12 @@ function createDemoRoots() {
   ];
 }
 
+const yieldFrame = () => new Promise((resolve) => setTimeout(resolve, 0));
+
 export class FileSystemManager {
   constructor() {
-    this.roots = createDemoRoots();
+    this.dismissedDemoIds = loadDismissedDemoRoots();
+    this.roots = createDemoRoots().filter((r) => !this.dismissedDemoIds.has(r.id));
     this.objectUrlCache = new Map();
     this.fsaSupported = typeof window !== 'undefined' && 'showDirectoryPicker' in window;
   }
@@ -372,8 +340,24 @@ export class FileSystemManager {
     return this.roots.find((r) => r.id === id) || null;
   }
 
+  hasDismissedDemoRoots() {
+    return this.dismissedDemoIds.size > 0;
+  }
+
+  restoreDemoRoots() {
+    if (!this.dismissedDemoIds.size) return [];
+    const freshDemos = createDemoRoots();
+    const restored = freshDemos.filter((demo) => !this.roots.some((r) => r.id === demo.id));
+    if (restored.length) {
+      this.roots.unshift(...restored);
+    }
+    this.dismissedDemoIds.clear();
+    saveDismissedDemoRoots(this.dismissedDemoIds);
+    return restored;
+  }
+
   /**
-   * Opens the OS native directory picker (supports local folders and mounted USB/SD removable drives).
+   * Opens the OS native directory picker (strictly read-only).
    */
   async mountNativeFolder({ removable = false } = {}) {
     if (!this.fsaSupported) {
@@ -385,7 +369,6 @@ export class FileSystemManager {
         mode: 'read',
       });
 
-      // Check if an identical root is already mounted
       for (const existing of this.roots) {
         if (existing.source === 'fsa' && existing.handle) {
           try {
@@ -451,7 +434,7 @@ export class FileSystemManager {
       const parts = rel.split('/').filter(Boolean);
       const subParts = parts.length > 1 ? parts.slice(1, -1) : [];
       const filename = parts[parts.length - 1] || file.name;
-      if (classifyFile(filename) === 'unsupported') continue;
+      if (classifyFile(filename) !== 'image') continue;
 
       let cursor = tree;
       for (const seg of subParts) {
@@ -479,12 +462,21 @@ export class FileSystemManager {
     return root;
   }
 
+  /**
+   * Removes any root (user-mounted OR built-in demo roots) from the sidebar.
+   * Strictly read-only: never touches files on disk.
+   */
   async unmountRoot(id) {
     const idx = this.roots.findIndex((r) => r.id === id);
     if (idx === -1) return false;
     const root = this.roots[idx];
-    if (root.source === 'demo') return false;
     this.roots.splice(idx, 1);
+
+    if (root.source === 'demo') {
+      this.dismissedDemoIds.add(id);
+      saveDismissedDemoRoots(this.dismissedDemoIds);
+      return true;
+    }
     if (root.source === 'fsa') {
       await removePersistedHandleRoot(id);
     }
@@ -506,16 +498,22 @@ export class FileSystemManager {
       const next = await root.handle.requestPermission({ mode: 'read' });
       root.status = next === 'granted' ? 'ready' : 'needs-permission';
       return next === 'granted';
-    } catch (err) {
+    } catch {
       root.status = 'disconnected';
       return false;
     }
   }
 
   /**
-   * Lists subfolders and compatible media files inside (rootId, pathSegments).
+   * Fast, non-blocking directory listing.
+   * Does NOT call entry.getFile() per file upfront (which froze large folders & USB drives).
+   * Metadata is populated lazily as thumbnails load or on-demand if sorting by size/date.
    */
-  async readDirectory(rootId, pathSegments = [], { showHidden = false, interactive = true } = {}) {
+  async readDirectory(
+    rootId,
+    pathSegments = [],
+    { showHidden = false, interactive = true, signal = null, onProgress = null } = {}
+  ) {
     const root = this.getRootById(rootId);
     if (!root) {
       throw new Error('Selected drive or folder is no longer available.');
@@ -544,8 +542,7 @@ export class FileSystemManager {
       const files = [];
       for (const f of node.files) {
         if (!showHidden && f.name.startsWith('.')) continue;
-        const kind = classifyFile(f.name);
-        if (kind === 'unsupported') continue;
+        if (classifyFile(f.name) !== 'image') continue;
         const ext = getExtension(f.name);
         files.push({
           id: `${rootId}/${[...pathSegments, f.name].join('/')}`,
@@ -553,16 +550,13 @@ export class FileSystemManager {
           path: [...pathSegments],
           name: f.name,
           ext,
-          kind,
+          kind: 'image',
           mime: getMimeType(f.name),
           size: f.size || 0,
           lastModified: f.lastModified || 0,
           width: f.width || null,
           height: f.height || null,
-          duration: f.duration || null,
           animated: Boolean(f.animated || ext === 'gif'),
-          isDemoVideo: Boolean(f.isDemoVideo),
-          posterUrl: f.posterUrl || null,
           staticUrl: f.url || null,
           fileObj: f.file || null,
           handle: null,
@@ -572,13 +566,13 @@ export class FileSystemManager {
       return { root, path: [...pathSegments], folders, files };
     }
 
-    // Native File System Access API
+    // Native File System Access API (strictly read-only)
     const granted = await this.ensureRootPermission(root, interactive);
     if (!granted) {
       const err = new Error(
         root.status === 'disconnected'
           ? `"${root.name}" appears to be disconnected or unmounted. Reconnect the drive and try again.`
-          : `Permission is required to read "${root.name}".`
+          : `Read-only permission is required to view "${root.name}".`
       );
       err.code = root.status === 'disconnected' ? 'DISCONNECTED' : 'NEEDS_PERMISSION';
       throw err;
@@ -596,9 +590,15 @@ export class FileSystemManager {
 
     const folders = [];
     const files = [];
+    let scanned = 0;
 
     try {
       for await (const [name, entry] of dirHandle.entries()) {
+        if (signal?.aborted) {
+          const abortErr = new Error('Scan cancelled');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
         if (!showHidden && name.startsWith('.')) continue;
 
         if (entry.kind === 'directory') {
@@ -612,18 +612,7 @@ export class FileSystemManager {
             handle: entry,
           });
         } else if (entry.kind === 'file') {
-          const kind = classifyFile(name);
-          if (kind === 'unsupported') continue;
-          let size = 0;
-          let lastModified = 0;
-          let fileObj = null;
-          try {
-            fileObj = await entry.getFile();
-            size = fileObj.size;
-            lastModified = fileObj.lastModified;
-          } catch {
-            // keep defaults if metadata read fails
-          }
+          if (classifyFile(name) !== 'image') continue;
           const ext = getExtension(name);
           files.push({
             id: `${rootId}/${[...pathSegments, name].join('/')}`,
@@ -631,21 +620,29 @@ export class FileSystemManager {
             path: [...pathSegments],
             name,
             ext,
-            kind,
+            kind: 'image',
             mime: getMimeType(name),
-            size,
-            lastModified,
+            size: 0,
+            lastModified: 0,
+            metadataLoaded: false,
             width: null,
             height: null,
-            duration: null,
             animated: ext === 'gif',
             handle: entry,
-            fileObj,
+            fileObj: null,
             staticUrl: null,
           });
         }
+
+        scanned++;
+        // Yield periodically so huge directories on USB drives never freeze the UI
+        if (scanned % 250 === 0) {
+          if (onProgress) onProgress({ folders: folders.length, images: files.length });
+          await yieldFrame();
+        }
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
       root.status = 'disconnected';
       const e = new Error(
         `Unable to read "${root.name}". If this is a removable drive, check that it is still mounted.`
@@ -656,6 +653,38 @@ export class FileSystemManager {
 
     folders.sort((a, b) => naturalCompare(a.name, b.name));
     return { root, path: [...pathSegments], folders, files };
+  }
+
+  /**
+   * Loads size/lastModified metadata in bounded parallel batches ONLY when the user
+   * explicitly chooses Date or Size sorting on an FSA folder.
+   */
+  async ensureMetadataBatch(files, { signal = null, onProgress = null } = {}) {
+    const missing = files.filter((f) => f.handle && !f.metadataLoaded);
+    if (!missing.length) return;
+
+    const BATCH = 16;
+    let done = 0;
+    for (let i = 0; i < missing.length; i += BATCH) {
+      if (signal?.aborted) return;
+      const chunk = missing.slice(i, i + BATCH);
+      await Promise.all(
+        chunk.map(async (item) => {
+          try {
+            const fileObj = item.fileObj || (await item.handle.getFile());
+            item.fileObj = fileObj;
+            item.size = fileObj.size;
+            item.lastModified = fileObj.lastModified;
+            item.metadataLoaded = true;
+          } catch {
+            item.metadataLoaded = true;
+          }
+        })
+      );
+      done += chunk.length;
+      if (onProgress) onProgress(done, missing.length);
+      await yieldFrame();
+    }
   }
 
   /**
@@ -696,7 +725,7 @@ export class FileSystemManager {
             subs.push({
               name,
               path: [...pathSegments, name],
-              hasChildren: true, // lazy-expanded on click
+              hasChildren: true,
             });
           }
         }
@@ -710,12 +739,10 @@ export class FileSystemManager {
 
   _findFirstPreviewUrl(folderNode) {
     for (const f of folderNode.files || []) {
-      const kind = classifyFile(f.name);
-      if (kind === 'image') {
+      if (classifyFile(f.name) === 'image') {
         if (f.url) return f.url;
         if (f.file) return this.getOrCreateBlobUrl(`webkit-preview:${f.name}:${f.size}`, f.file);
       }
-      if (kind === 'video' && f.posterUrl) return f.posterUrl;
     }
     for (const sub of folderNode.folders || []) {
       const nested = this._findFirstPreviewUrl(sub);
@@ -728,13 +755,22 @@ export class FileSystemManager {
     if (this.objectUrlCache.has(key)) {
       return this.objectUrlCache.get(key);
     }
+    // Keep full-res blob cache bounded so memory stays lean
+    if (this.objectUrlCache.size > 90) {
+      const firstKey = this.objectUrlCache.keys().next().value;
+      if (firstKey) {
+        URL.revokeObjectURL(this.objectUrlCache.get(firstKey));
+        this.objectUrlCache.delete(firstKey);
+      }
+    }
     const url = URL.createObjectURL(fileOrBlob);
     this.objectUrlCache.set(key, url);
     return url;
   }
 
   /**
-   * Resolves a displayable URL (preserves native animated GIF playback without re-encoding).
+   * Resolves a full-resolution displayable URL (used by the full-screen ImageViewer
+   * and animated GIFs). Preserves native GIF animation without re-encoding.
    */
   async getFileUrl(item) {
     if (item.staticUrl) return item.staticUrl;
@@ -749,6 +785,9 @@ export class FileSystemManager {
     if (item.handle) {
       const file = await item.handle.getFile();
       item.fileObj = file;
+      item.size = file.size;
+      item.lastModified = file.lastModified;
+      item.metadataLoaded = true;
       return file;
     }
     if (item.staticUrl) {
@@ -757,18 +796,5 @@ export class FileSystemManager {
       return new File([blob], item.name, { type: item.mime || blob.type });
     }
     return null;
-  }
-
-  /**
-   * Periodically prune old blob URLs if cache grows huge while keeping active view fast.
-   */
-  clearUnusedUrls(activeIds = new Set()) {
-    if (this.objectUrlCache.size < 160) return;
-    for (const [key, url] of this.objectUrlCache.entries()) {
-      if (!activeIds.has(key)) {
-        URL.revokeObjectURL(url);
-        this.objectUrlCache.delete(key);
-      }
-    }
   }
 }

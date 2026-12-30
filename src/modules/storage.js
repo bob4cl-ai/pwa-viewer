@@ -1,4 +1,5 @@
 const SETTINGS_KEY = 'pwa-viewer-settings-v1';
+const DISMISSED_DEMOS_KEY = 'pwa-viewer-dismissed-demos-v1';
 const DB_NAME = 'pwa-viewer-storage';
 const DB_VERSION = 1;
 const STORE_ROOTS = 'mounted_roots';
@@ -18,8 +19,6 @@ export const DEFAULT_SETTINGS = {
     rootId: 'demo-local',
     path: [],
   },
-  externalVideoAppId: 'system-chooser',
-  customVideoApps: [],
   gridDensity: 'comfortable', // 'compact' | 'comfortable' | 'large'
   sortBy: 'name-asc', // 'name-asc' | 'name-desc' | 'size-desc' | 'date-desc'
   showFilenames: true,
@@ -31,7 +30,7 @@ export function loadSettings() {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return structuredClone(DEFAULT_SETTINGS);
     const parsed = JSON.parse(raw);
-    return {
+    const merged = {
       ...structuredClone(DEFAULT_SETTINGS),
       ...parsed,
       defaultStartupFolder: {
@@ -42,8 +41,10 @@ export function loadSettings() {
         ...DEFAULT_SETTINGS.lastUsedFolder,
         ...(parsed.lastUsedFolder || {}),
       },
-      customVideoApps: Array.isArray(parsed.customVideoApps) ? parsed.customVideoApps : [],
     };
+    delete merged.externalVideoAppId;
+    delete merged.customVideoApps;
+    return merged;
   } catch {
     return structuredClone(DEFAULT_SETTINGS);
   }
@@ -54,6 +55,24 @@ export function saveSettings(settings) {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
   } catch (err) {
     console.warn('Could not persist settings:', err);
+  }
+}
+
+export function loadDismissedDemoRoots() {
+  try {
+    const raw = localStorage.getItem(DISMISSED_DEMOS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(parsed) ? parsed : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveDismissedDemoRoots(idSet) {
+  try {
+    localStorage.setItem(DISMISSED_DEMOS_KEY, JSON.stringify(Array.from(idSet)));
+  } catch {
+    // ignore storage errors
   }
 }
 

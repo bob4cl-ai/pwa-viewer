@@ -4,10 +4,12 @@ import './styles/app.css';
 import { icons } from './modules/icons.js';
 import { loadSettings, saveSettings } from './modules/storage.js';
 import { FileSystemManager } from './modules/fileSystem.js';
+import { ThumbnailManager } from './modules/thumbnailer.js';
 import { OrientationManager } from './modules/orientation.js';
-import { VideoLauncher } from './modules/videoLauncher.js';
 import { ImageViewer } from './modules/viewer.js';
 import { formatFileSize, naturalCompare } from './modules/mediaTypes.js';
+
+const CHUNK_SIZE = 60;
 
 const escapeHtml = (str = '') =>
   String(str)
@@ -28,7 +30,11 @@ class PwaViewerApp {
 
     this.settings = loadSettings();
     this.fs = new FileSystemManager();
-    this.videoLauncher = new VideoLauncher();
+    this.thumbnailer = new ThumbnailManager(this.fs, {
+      maxConcurrency: 4,
+      maxCacheEntries: 300,
+      thumbWidth: 360,
+    });
     this.orientation = new OrientationManager(this.shellEl, (state) => {
       this._onOrientationChange(state);
     });
@@ -41,22 +47,23 @@ class PwaViewerApp {
     });
 
     // App navigation & UI state
-    this.currentRootId = 'demo-local';
+    this.currentRootId = null;
     this.currentPath = [];
     this.currentData = { folders: [], files: [] };
     this.currentError = null;
     this.isLoading = false;
+    this._navAbort = null;
+    this._chunkObserver = null;
+    this._renderedCount = 0;
+    this._activeSortedFiles = [];
 
-    this.mediaFilter = 'all'; // 'all' (default) | 'images' | 'videos'
     this.sidebarCollapsedDesktop = false;
     this.sidebarOpenMobile = false;
     this.expandedTreeKeys = new Set(['demo-local', 'demo-usb']);
-    this.treeChildrenCache = new Map(); // key -> Array<{name, path, hasChildren}>
+    this.treeChildrenCache = new Map();
     this.pendingFallbackRemovable = false;
     this.deferredInstallPrompt = null;
-    this.activeModal = null; // null | 'settings' | 'video-handoff'
-    this.showAddAppForm = false;
-    this.videoThumbCache = new Map();
+    this.activeModal = null; // null | 'settings'
   }
 
   async init() {
@@ -71,6 +78,18 @@ class PwaViewerApp {
     });
 
     await this.fs.init();
+    this._renderLayoutSkeleton();
+
+    const roots = this.fs.getRoots();
+    if (!roots.length) {
+      this.currentRootId = null;
+      this.currentPath = [];
+      this._renderTopbar();
+      this._renderSidebarTree();
+      this._renderGallery();
+      this._initLaunchQueue();
+      return;
+    }
 
     // Determine startup folder (Last Used Folder vs Default Startup Folder)
     const target =
@@ -79,11 +98,10 @@ class PwaViewerApp {
         : this.settings.lastUsedFolder;
 
     const validRoot =
-      target && this.fs.getRootById(target.rootId) ? target.rootId : this.fs.getRoots()[0].id;
+      target && this.fs.getRootById(target.rootId) ? target.rootId : roots[0].id;
     const targetPath =
       target && target.rootId === validRoot && Array.isArray(target.path) ? [...target.path] : [];
 
-    this._renderLayoutSkeleton();
     await this._preloadTreeRoot(validRoot);
     await this.navigate(validRoot, targetPath, { interactive: false });
 
@@ -175,7 +193,7 @@ class PwaViewerApp {
     });
   }
 
-  updateSettings(patch) {
+  async updateSettings(patch) {
     this.settings = { ...this.settings, ...patch };
     saveSettings(this.settings);
 
@@ -190,20 +208,19 @@ class PwaViewerApp {
 
     if ('showHiddenFiles' in patch) {
       this.treeChildrenCache.clear();
-      this.navigate(this.currentRootId, this.currentPath, { interactive: false });
-    } else if (
-      'gridDensity' in patch ||
-      'sortBy' in patch ||
-      'showFilenames' in patch ||
-      'externalVideoAppId' in patch ||
-      'customVideoApps' in patch
-    ) {
+      if (this.currentRootId) {
+        await this.navigate(this.currentRootId, this.currentPath, { interactive: false });
+      }
+    } else if ('sortBy' in patch) {
+      await this._resortAndRenderGallery();
+      this._renderTopbar();
+    } else if ('gridDensity' in patch || 'showFilenames' in patch) {
       this._renderGallery();
       this._renderTopbar();
     }
 
     if (this.activeModal === 'settings') {
-      this._syncSettingsModal('customVideoApps' in patch);
+      this._syncSettingsModal();
     }
   }
 
@@ -211,7 +228,7 @@ class PwaViewerApp {
     this._renderSidebarFooter(state);
     this.viewer.onOrientationUpdated();
     if (this.activeModal === 'settings') {
-      this._syncSettingsModal(false);
+      this._syncSettingsModal();
     }
   }
 
@@ -257,6 +274,23 @@ class PwaViewerApp {
     this.fallbackInput.click();
   }
 
+  async restoreDemos() {
+    const restored = this.fs.restoreDemoRoots();
+    if (!restored.length) return;
+    for (const demo of restored) {
+      this.expandedTreeKeys.add(demo.id);
+      await this._preloadTreeRoot(demo.id);
+    }
+    this._renderSidebarTree();
+    if (!this.currentRootId) {
+      await this.navigate(restored[0].id, []);
+    }
+    if (this.activeModal === 'settings') {
+      this._syncSettingsModal();
+    }
+    this.showToast('Demo folders restored.');
+  }
+
   async _preloadTreeRoot(rootId) {
     const subs = await this.fs.listSubfolders(rootId, [], this.settings.showHiddenFiles);
     this.treeChildrenCache.set(rootId, subs);
@@ -279,6 +313,24 @@ class PwaViewerApp {
   }
 
   async navigate(rootId, pathSegments = [], { interactive = true } = {}) {
+    if (!rootId) {
+      this.currentRootId = null;
+      this.currentPath = [];
+      this.currentData = { folders: [], files: [] };
+      this.currentError = null;
+      this._renderTopbar();
+      this._renderSidebarTree();
+      this._renderGallery();
+      return;
+    }
+
+    // Cancel any in-flight scan & pending thumbnail jobs immediately
+    if (this._navAbort) this._navAbort.abort();
+    this._navAbort = new AbortController();
+    const { signal } = this._navAbort;
+    this._cleanupChunkObserver();
+    this.thumbnailer.resetForContainer(null);
+
     this.isLoading = true;
     this.currentRootId = rootId;
     this.currentPath = [...pathSegments];
@@ -286,27 +338,30 @@ class PwaViewerApp {
     this.sidebarOpenMobile = false;
     this._syncSidebarClasses();
 
-    // Ensure ancestor tree branches are expanded & loaded for smooth sync
-    this.expandedTreeKeys.add(rootId);
-    let prefix = [];
-    for (const seg of pathSegments) {
-      const parentKey = this._treeKey(rootId, prefix);
-      this.expandedTreeKeys.add(parentKey);
-      if (!this.treeChildrenCache.has(parentKey)) {
-        const subs = await this.fs.listSubfolders(rootId, prefix, this.settings.showHiddenFiles);
-        this.treeChildrenCache.set(parentKey, subs);
-      }
-      prefix = [...prefix, seg];
-    }
-
     this._renderTopbar();
     this._renderSidebarTree();
+
+    // Show non-blocking scanning state only if folder scan takes > 110ms
+    const loadingTimer = setTimeout(() => {
+      if (this.isLoading && !signal.aborted) {
+        this._renderScanningState('Scanning folder…');
+      }
+    }, 110);
 
     try {
       const data = await this.fs.readDirectory(rootId, pathSegments, {
         showHidden: this.settings.showHiddenFiles,
         interactive,
+        signal,
+        onProgress: ({ images, folders }) => {
+          if (signal.aborted) return;
+          this._renderScanningState(
+            `Scanning folder… ${images.toLocaleString()} images${folders ? `, ${folders} folders` : ''} found`
+          );
+        },
       });
+      if (signal.aborted) return;
+
       this.currentData = data;
       this.currentError = null;
 
@@ -320,30 +375,94 @@ class PwaViewerApp {
         }))
       );
 
+      // Expand ancestor tree branches lazily in background (never blocks gallery paint)
+      this._syncAncestorsInBackground(rootId, pathSegments);
+
+      // If sorting by date or size on an FSA folder, load metadata in non-blocking batches
+      if (this.settings.sortBy === 'date-desc' || this.settings.sortBy === 'size-desc') {
+        const needsMeta = data.files.some((f) => f.handle && !f.metadataLoaded);
+        if (needsMeta) {
+          this._renderScanningState(`Reading file metadata for sorting…`);
+          await this.fs.ensureMetadataBatch(data.files, {
+            signal,
+            onProgress: (done, total) => {
+              if (!signal.aborted) {
+                this._renderScanningState(`Reading file metadata… ${done} / ${total}`);
+              }
+            },
+          });
+          if (signal.aborted) return;
+        }
+      }
+
       // Persist last used folder
       this.settings.lastUsedFolder = { rootId, path: [...pathSegments] };
       saveSettings(this.settings);
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       this.currentData = { folders: [], files: [] };
       this.currentError = err;
     } finally {
-      this.isLoading = false;
-      this._renderTopbar();
-      this._renderSidebarTree();
-      this._renderGallery();
-      const scroller = this.appEl.querySelector('#gallery-scroll');
-      if (scroller) scroller.scrollTop = 0;
+      clearTimeout(loadingTimer);
+      if (!signal.aborted) {
+        this.isLoading = false;
+        this._renderTopbar();
+        this._renderSidebarTree();
+        this._renderGallery();
+        const scroller = this.appEl.querySelector('#gallery-scroll');
+        if (scroller) scroller.scrollTop = 0;
+      }
     }
   }
 
+  async _syncAncestorsInBackground(rootId, pathSegments) {
+    this.expandedTreeKeys.add(rootId);
+    let prefix = [];
+    for (const seg of pathSegments) {
+      const parentKey = this._treeKey(rootId, prefix);
+      this.expandedTreeKeys.add(parentKey);
+      if (!this.treeChildrenCache.has(parentKey)) {
+        const subs = await this.fs.listSubfolders(rootId, prefix, this.settings.showHiddenFiles);
+        this.treeChildrenCache.set(parentKey, subs);
+      }
+      prefix = [...prefix, seg];
+    }
+    this._renderSidebarTree();
+  }
+
+  async _resortAndRenderGallery() {
+    if (!this.currentRootId || this.currentError) return;
+    if (this.settings.sortBy === 'date-desc' || this.settings.sortBy === 'size-desc') {
+      const files = this.currentData.files || [];
+      const needsMeta = files.some((f) => f.handle && !f.metadataLoaded);
+      if (needsMeta) {
+        if (this._navAbort) this._navAbort.abort();
+        this._navAbort = new AbortController();
+        const { signal } = this._navAbort;
+        this._renderScanningState('Reading file metadata for sorting…');
+        await this.fs.ensureMetadataBatch(files, {
+          signal,
+          onProgress: (done, total) => {
+            if (!signal.aborted) {
+              this._renderScanningState(`Reading file metadata… ${done} / ${total}`);
+            }
+          },
+        });
+        if (signal.aborted) return;
+      }
+    }
+    this._renderGallery();
+  }
+
   navigateUp() {
-    if (this.currentPath.length === 0) return;
+    if (!this.currentRootId || this.currentPath.length === 0) return;
     this.navigate(this.currentRootId, this.currentPath.slice(0, -1));
   }
 
   getFolderDisplayLabel(rootId, path = []) {
+    if (!rootId) return 'None selected';
     const root = this.fs.getRootById(rootId);
-    const rootName = root ? root.name : 'Unknown Drive';
+    const rootName = root ? root.name : 'Removed Folder';
     return path.length ? `${rootName} / ${path.join(' / ')}` : rootName;
   }
 
@@ -359,7 +478,7 @@ class PwaViewerApp {
             <img src="./icons/icon-192.png" alt="" class="brand-logo" />
             <div>
               <div class="brand-title">PWA Viewer</div>
-              <span class="brand-sub">Read-Only Gallery</span>
+              <span class="brand-sub">Read-Only Image Gallery</span>
             </div>
           </div>
           <button type="button" class="icon-btn" id="sidebar-close-mobile-btn" aria-label="Close navigation drawer" title="Close sidebar">
@@ -373,11 +492,11 @@ class PwaViewerApp {
               <span>Mount Storage</span>
             </div>
             <div class="mount-actions">
-              <button type="button" class="mount-btn mount-btn--primary" id="mount-local-btn" title="Open a local folder from this device">
+              <button type="button" class="mount-btn mount-btn--primary" id="mount-local-btn" title="Open a local folder (read-only)">
                 ${icons.folderPlus(16)}
                 <span>Folder</span>
               </button>
-              <button type="button" class="mount-btn" id="mount-removable-btn" title="Mount a connected USB drive or SD card">
+              <button type="button" class="mount-btn" id="mount-removable-btn" title="Mount a connected USB drive or SD card (read-only)">
                 ${icons.usb(16)}
                 <span>USB / SD</span>
               </button>
@@ -397,7 +516,7 @@ class PwaViewerApp {
 
       <main class="main-pane">
         <header class="topbar" id="topbar"></header>
-        <section class="gallery-scroll" id="gallery-scroll" aria-label="Media gallery"></section>
+        <section class="gallery-scroll" id="gallery-scroll" aria-label="Image gallery"></section>
       </main>
     `;
 
@@ -466,6 +585,15 @@ class PwaViewerApp {
     const host = this.appEl.querySelector('#sidebar-tree');
     if (!host) return;
     const roots = this.fs.getRoots();
+
+    if (!roots.length) {
+      host.innerHTML = `
+        <div class="sidebar-empty">
+          No folders mounted yet. Use <strong>Folder</strong> or <strong>USB / SD</strong> above to add one.
+        </div>
+      `;
+      return;
+    }
 
     const renderBranch = (rootId, path, depth) => {
       const key = this._treeKey(rootId, path);
@@ -544,11 +672,13 @@ class PwaViewerApp {
                 <span class="tree-node-label">${escapeHtml(root.name)}</span>
                 ${statusBadge}
               </button>
-              ${
-                root.source !== 'demo'
-                  ? `<button type="button" class="drive-remove-btn" data-unmount-root="${escapeHtml(root.id)}" title="Remove shortcut from sidebar (files on disk are untouched)" aria-label="Remove ${escapeHtml(root.name)} from sidebar">${icons.close(14)}</button>`
-                  : ''
-              }
+              <button
+                type="button"
+                class="drive-remove-btn"
+                data-unmount-root="${escapeHtml(root.id)}"
+                title="Remove ${escapeHtml(root.name)} from sidebar (files on disk are untouched)"
+                aria-label="Remove ${escapeHtml(root.name)} from sidebar"
+              >${icons.close(14)}</button>
             </div>
             ${renderBranch(root.id, [], 1)}
           </div>
@@ -577,13 +707,19 @@ class PwaViewerApp {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
         const id = btn.dataset.unmountRoot;
+        const root = this.fs.getRootById(id);
+        const name = root?.name || 'Folder';
         const removed = await this.fs.unmountRoot(id);
         if (removed) {
-          this.showToast('Storage unmounted.');
+          this.showToast(`Removed "${name}" from sidebar.`);
           if (this.currentRootId === id) {
-            await this.navigate(this.fs.getRoots()[0].id, []);
+            const nextRoot = this.fs.getRoots()[0];
+            await this.navigate(nextRoot ? nextRoot.id : null, []);
           } else {
             this._renderSidebarTree();
+          }
+          if (this.activeModal === 'settings') {
+            this._syncSettingsModal();
           }
         }
       });
@@ -593,26 +729,29 @@ class PwaViewerApp {
   _renderTopbar() {
     const topbar = this.appEl.querySelector('#topbar');
     if (!topbar) return;
-    const root = this.fs.getRootById(this.currentRootId);
-    const rootLabel = root ? root.name : 'Library';
-    const canGoUp = this.currentPath.length > 0;
+    const root = this.currentRootId ? this.fs.getRootById(this.currentRootId) : null;
+    const canGoUp = Boolean(root && this.currentPath.length > 0);
 
-    const crumbs = [
-      `<button type="button" class="crumb-btn ${this.currentPath.length === 0 ? 'crumb-btn--current' : ''}" data-crumb-depth="0">
-        ${root?.removable ? icons.usb(15) : icons.hardDrive(15)}
-        <span>${escapeHtml(rootLabel)}</span>
-      </button>`,
-    ];
+    const crumbs = root
+      ? [
+          `<button type="button" class="crumb-btn ${this.currentPath.length === 0 ? 'crumb-btn--current' : ''}" data-crumb-depth="0">
+            ${root.removable ? icons.usb(15) : icons.hardDrive(15)}
+            <span>${escapeHtml(root.name)}</span>
+          </button>`,
+        ]
+      : [`<span class="crumb-btn crumb-btn--current">PWA Viewer</span>`];
 
-    this.currentPath.forEach((seg, idx) => {
-      const isLast = idx === this.currentPath.length - 1;
-      crumbs.push(`<span class="crumb-sep">${icons.chevronRight(14)}</span>`);
-      crumbs.push(
-        `<button type="button" class="crumb-btn ${isLast ? 'crumb-btn--current' : ''}" data-crumb-depth="${idx + 1}">
-          <span>${escapeHtml(seg)}</span>
-        </button>`
-      );
-    });
+    if (root) {
+      this.currentPath.forEach((seg, idx) => {
+        const isLast = idx === this.currentPath.length - 1;
+        crumbs.push(`<span class="crumb-sep">${icons.chevronRight(14)}</span>`);
+        crumbs.push(
+          `<button type="button" class="crumb-btn ${isLast ? 'crumb-btn--current' : ''}" data-crumb-depth="${idx + 1}">
+            <span>${escapeHtml(seg)}</span>
+          </button>`
+        );
+      });
+    }
 
     topbar.innerHTML = `
       <button type="button" class="icon-btn" id="toggle-sidebar-btn" title="Toggle folders sidebar" aria-label="Toggle sidebar">
@@ -627,14 +766,14 @@ class PwaViewerApp {
       </nav>
 
       <div class="topbar-actions">
-        <select id="sort-select" class="select-compact hide-on-phone" aria-label="Sort media">
+        <select id="sort-select" class="select-compact hide-on-phone" aria-label="Sort images">
           <option value="name-asc">Name A–Z</option>
           <option value="name-desc">Name Z–A</option>
           <option value="date-desc">Newest</option>
           <option value="size-desc">Largest</option>
         </select>
 
-        <button type="button" class="icon-btn" id="refresh-folder-btn" title="Refresh folder" aria-label="Refresh folder">
+        <button type="button" class="icon-btn" id="refresh-folder-btn" ${root ? '' : 'disabled'} title="Refresh folder" aria-label="Refresh folder">
           ${icons.refresh(17)}
         </button>
 
@@ -680,6 +819,7 @@ class PwaViewerApp {
     }
 
     topbar.querySelector('#refresh-folder-btn').addEventListener('click', () => {
+      if (!this.currentRootId) return;
       this.treeChildrenCache.delete(this._treeKey(this.currentRootId, this.currentPath));
       this.navigate(this.currentRootId, this.currentPath);
     });
@@ -700,7 +840,7 @@ class PwaViewerApp {
     });
   }
 
-  _getSortedFilteredFiles() {
+  _getSortedFiles() {
     const raw = [...(this.currentData.files || [])];
     const sortBy = this.settings.sortBy;
 
@@ -711,14 +851,67 @@ class PwaViewerApp {
       return naturalCompare(a.name, b.name);
     });
 
-    if (this.mediaFilter === 'images') return raw.filter((f) => f.kind === 'image');
-    if (this.mediaFilter === 'videos') return raw.filter((f) => f.kind === 'video');
     return raw;
+  }
+
+  _renderScanningState(message) {
+    const host = this.appEl.querySelector('#gallery-scroll');
+    if (!host) return;
+    const existing = host.querySelector('#scanning-status-text');
+    if (existing) {
+      existing.textContent = message;
+      return;
+    }
+    host.innerHTML = `
+      <div class="state-card">
+        <div class="spinner" aria-hidden="true"></div>
+        <h1 class="state-title">Opening Folder</h1>
+        <p class="state-desc" id="scanning-status-text">${escapeHtml(message)}</p>
+      </div>
+    `;
+  }
+
+  _cleanupChunkObserver() {
+    if (this._chunkObserver) {
+      this._chunkObserver.disconnect();
+      this._chunkObserver = null;
+    }
   }
 
   _renderGallery() {
     const host = this.appEl.querySelector('#gallery-scroll');
     if (!host) return;
+
+    this._cleanupChunkObserver();
+    this.thumbnailer.resetForContainer(host);
+
+    // Empty workspace when user removed all roots (including demos)
+    if (!this.currentRootId) {
+      host.innerHTML = `
+        <div class="state-card">
+          <div class="state-icon">${icons.folderPlus(24)}</div>
+          <h1 class="state-title">Mount a Folder to Get Started</h1>
+          <p class="state-desc">PWA Viewer is a strictly read-only viewer for still images and animated GIFs. Mount a local folder or removable USB / SD drive to browse.</p>
+          <div class="inline-row" style="flex-wrap:wrap;justify-content:center;">
+            <button type="button" class="pill-btn pill-btn--accent" id="welcome-mount-local-btn">
+              ${icons.folderPlus(15)} Mount Folder
+            </button>
+            <button type="button" class="pill-btn" id="welcome-mount-usb-btn">
+              ${icons.usb(15)} Mount USB / SD
+            </button>
+          </div>
+          ${
+            this.fs.hasDismissedDemoRoots()
+              ? `<button type="button" class="text-link-btn" id="welcome-restore-demos-btn">Restore Demo Folders</button>`
+              : ''
+          }
+        </div>
+      `;
+      host.querySelector('#welcome-mount-local-btn').addEventListener('click', () => this.mountDriveOrFolder(false));
+      host.querySelector('#welcome-mount-usb-btn').addEventListener('click', () => this.mountDriveOrFolder(true));
+      host.querySelector('#welcome-restore-demos-btn')?.addEventListener('click', () => this.restoreDemos());
+      return;
+    }
 
     const root = this.fs.getRootById(this.currentRootId);
     const title = this.currentPath.length
@@ -736,33 +929,27 @@ class PwaViewerApp {
               ? ' PWA Viewer is strictly read-only (it never edits or deletes files). Select "Allow on every visit" when Chrome prompts—or install PWA Viewer as an app—so access persists across sessions.'
               : ''
           }</p>
-          <div class="inline-row">
+          <div class="inline-row" style="flex-wrap:wrap;justify-content:center;">
             <button type="button" class="pill-btn pill-btn--accent" id="retry-permission-btn">
               ${needsPerm ? 'Allow Read Access' : 'Retry'}
             </button>
-            <button type="button" class="pill-btn" id="fallback-demo-btn">Open Sample Library</button>
+            <button type="button" class="pill-btn" id="error-mount-other-btn">Mount Another Folder</button>
           </div>
         </div>
       `;
       host.querySelector('#retry-permission-btn').addEventListener('click', () => {
         this.navigate(this.currentRootId, this.currentPath, { interactive: true });
       });
-      host.querySelector('#fallback-demo-btn').addEventListener('click', () => {
-        this.navigate('demo-local', []);
+      host.querySelector('#error-mount-other-btn').addEventListener('click', () => {
+        this.mountDriveOrFolder(false);
       });
       return;
     }
 
     const folders = this.currentData.folders || [];
-    const allFiles = this.currentData.files || [];
-    const imageCount = allFiles.filter((f) => f.kind === 'image').length;
-    const videoCount = allFiles.filter((f) => f.kind === 'video').length;
-    const visibleFiles = this._getSortedFilteredFiles();
-    const viewerImagesOnly = visibleFiles.filter((f) => f.kind === 'image');
-    const selectedVideoApp = this.videoLauncher.getSelectedApp(
-      this.settings.externalVideoAppId,
-      this.settings.customVideoApps
-    );
+    const sortedFiles = this._getSortedFiles();
+    this._activeSortedFiles = sortedFiles;
+    this._renderedCount = 0;
 
     const gridClass =
       this.settings.gridDensity === 'compact'
@@ -771,31 +958,21 @@ class PwaViewerApp {
           ? 'media-grid media-grid--large'
           : 'media-grid';
 
-    const countsText = [
-      folders.length ? `${folders.length} ${folders.length === 1 ? 'folder' : 'folders'}` : '',
-      imageCount ? `${imageCount} ${imageCount === 1 ? 'image' : 'images'}` : '',
-      videoCount ? `${videoCount} ${videoCount === 1 ? 'video' : 'videos'}` : '',
-    ]
-      .filter(Boolean)
-      .join(' · ') || 'Empty folder';
+    const countsText =
+      [
+        folders.length ? `${folders.length} ${folders.length === 1 ? 'folder' : 'folders'}` : '',
+        sortedFiles.length
+          ? `${sortedFiles.length.toLocaleString()} ${sortedFiles.length === 1 ? 'image' : 'images'}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' · ') || 'Empty folder';
 
     host.innerHTML = `
       <div class="gallery-meta-bar">
         <div class="folder-heading-group">
           <h1 class="folder-title">${escapeHtml(title)}</h1>
           <span class="folder-counts">${escapeHtml(countsText)}</span>
-        </div>
-
-        <div class="filter-chips" role="tablist" aria-label="Filter compatible media">
-          <button type="button" class="filter-chip ${this.mediaFilter === 'all' ? 'filter-chip--active' : ''}" data-filter="all">
-            All (${allFiles.length})
-          </button>
-          <button type="button" class="filter-chip ${this.mediaFilter === 'images' ? 'filter-chip--active' : ''}" data-filter="images">
-            Images (${imageCount})
-          </button>
-          <button type="button" class="filter-chip ${this.mediaFilter === 'videos' ? 'filter-chip--active' : ''}" data-filter="videos">
-            Videos (${videoCount})
-          </button>
         </div>
       </div>
 
@@ -827,83 +1004,18 @@ class PwaViewerApp {
       }
 
       ${
-        visibleFiles.length
+        sortedFiles.length
           ? `
-        <div class="section-label">Media</div>
-        <div class="${gridClass}" id="media-grid">
-          ${visibleFiles
-            .map((file, idx) => {
-              const isVideo = file.kind === 'video';
-              const badgeHtml = isVideo
-                ? `<span class="type-badge type-badge--video">${icons.film(11)} ${escapeHtml(file.ext)}</span>`
-                : file.ext === 'gif'
-                  ? `<span class="type-badge type-badge--gif">GIF</span>`
-                  : `<span class="type-badge">${escapeHtml(file.ext)}</span>`;
-
-              const dimsText =
-                file.width && file.height
-                  ? `${file.width}×${file.height}`
-                  : isVideo && file.duration
-                    ? file.duration
-                    : '';
-
-              return `
-                <button
-                  type="button"
-                  class="media-card"
-                  data-media-idx="${idx}"
-                  aria-label="${isVideo ? 'Open video externally: ' : 'View image: '}${escapeHtml(file.name)}"
-                >
-                  <div class="media-thumb-box">
-                    <img
-                      class="media-thumb-img"
-                      data-thumb-id="${escapeHtml(file.id)}"
-                      alt="${escapeHtml(file.name)}"
-                      loading="lazy"
-                      decoding="async"
-                    />
-                    <div class="media-badge-row">
-                      ${badgeHtml}
-                    </div>
-                    ${
-                      isVideo
-                        ? `
-                      <div class="video-play-overlay">
-                        <div class="video-play-circle">${icons.play(18)}</div>
-                      </div>
-                      <div class="video-ext-hint" title="Plays in ${escapeHtml(selectedVideoApp.name)}">
-                        ${icons.externalLink(11)}
-                        <span>External</span>
-                      </div>
-                    `
-                        : ''
-                    }
-                  </div>
-                  ${
-                    this.settings.showFilenames
-                      ? `
-                    <div class="media-card-caption">
-                      <div class="media-card-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</div>
-                      <div class="media-card-sub">
-                        <span>${escapeHtml(dimsText || file.ext.toUpperCase())}</span>
-                        <span>${escapeHtml(formatFileSize(file.size))}</span>
-                      </div>
-                    </div>
-                  `
-                      : ''
-                  }
-                </button>
-              `;
-            })
-            .join('')}
-        </div>
+        <div class="section-label">Images</div>
+        <div class="${gridClass}" id="media-grid"></div>
+        <div id="gallery-load-more-sentinel" class="load-more-sentinel" aria-hidden="true"></div>
       `
           : !folders.length
             ? `
         <div class="state-card">
           <div class="state-icon">${icons.image(24)}</div>
-          <h2 class="state-title">No compatible media in this folder</h2>
-          <p class="state-desc">Supported images (PNG, JPG, BMP, GIF, WebP, AVIF, SVG) and videos (MP4, WebM, MOV, MKV) appear here automatically.</p>
+          <h2 class="state-title">No compatible images in this folder</h2>
+          <p class="state-desc">Supported still images and animated GIFs (PNG, JPG, BMP, GIF, WebP, AVIF, SVG) appear here automatically.</p>
           <div class="inline-row">
             ${
               this.currentPath.length
@@ -918,14 +1030,6 @@ class PwaViewerApp {
       }
     `;
 
-    // Bind filter chips
-    host.querySelectorAll('[data-filter]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.mediaFilter = btn.dataset.filter;
-        this._renderGallery();
-      });
-    });
-
     // Bind subfolder diving
     host.querySelectorAll('[data-folder-idx]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -934,147 +1038,106 @@ class PwaViewerApp {
       });
     });
 
-    // Bind empty state buttons
     host.querySelector('#empty-go-up-btn')?.addEventListener('click', () => this.navigateUp());
     host.querySelector('#empty-mount-btn')?.addEventListener('click', () => this.mountDriveOrFolder(false));
 
-    // Hydrate thumbnails and bind media clicks
-    host.querySelectorAll('[data-media-idx]').forEach((btn) => {
-      const idx = Number(btn.dataset.mediaIdx);
-      const item = visibleFiles[idx];
-      const imgEl = btn.querySelector('.media-thumb-img');
+    if (!sortedFiles.length) return;
 
-      this._hydrateThumbnail(item, imgEl);
+    const gridEl = host.querySelector('#media-grid');
+    const sentinelEl = host.querySelector('#gallery-load-more-sentinel');
 
-      btn.addEventListener('click', () => {
-        if (item.kind === 'video') {
-          this._handleVideoClick(item);
-        } else {
-          // Open full-screen image viewer using ONLY images (videos excluded!)
-          const imageIdx = viewerImagesOnly.findIndex((x) => x.id === item.id);
-          this.viewer.open(viewerImagesOnly, Math.max(0, imageIdx), this.settings);
-        }
-      });
-    });
-  }
+    // Render first chunk immediately so even 5,000-photo folders paint in < 30ms
+    this._appendNextImageChunk(gridEl, sentinelEl);
 
-  async _hydrateThumbnail(item, imgEl) {
-    if (!item || !imgEl) return;
-    if (item.kind === 'image') {
-      const url = await this.fs.getFileUrl(item);
-      if (url) imgEl.src = url;
-      return;
-    }
-
-    // Video thumbnail: use posterUrl if present or extract first video frame via offscreen <video>
-    if (item.posterUrl) {
-      imgEl.src = item.posterUrl;
-      return;
-    }
-    if (this.videoThumbCache.has(item.id)) {
-      imgEl.src = this.videoThumbCache.get(item.id);
-      return;
-    }
-
-    try {
-      const url = await this.fs.getFileUrl(item);
-      if (!url) return;
-      const vid = document.createElement('video');
-      vid.src = url;
-      vid.muted = true;
-      vid.playsInline = true;
-      vid.preload = 'metadata';
-      vid.currentTime = 0.5;
-      await new Promise((resolve) => {
-        const done = () => resolve();
-        vid.onloadeddata = done;
-        vid.onerror = done;
-        setTimeout(done, 1800);
-      });
-      if (vid.videoWidth && vid.videoHeight) {
-        const canvas = document.createElement('canvas');
-        canvas.width = 400;
-        canvas.height = Math.round((400 * vid.videoHeight) / vid.videoWidth);
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
-        this.videoThumbCache.set(item.id, dataUrl);
-        imgEl.src = dataUrl;
-      }
-    } catch {
-      // keep sleek dark video placeholder
+    // Automatically append more chunks as the user scrolls down
+    if (this._renderedCount < sortedFiles.length && sentinelEl) {
+      this._chunkObserver = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            this._appendNextImageChunk(gridEl, sentinelEl);
+          }
+        },
+        { root: host, rootMargin: '800px 0px' }
+      );
+      this._chunkObserver.observe(sentinelEl);
     }
   }
 
-  // =========================================================================
-  // EXTERNAL VIDEO LAUNCHER FLOW
-  // =========================================================================
-  async _handleVideoClick(item) {
-    if (this._videoLaunchBusy) return;
-    this._videoLaunchBusy = true;
-    try {
-      const result = await this.videoLauncher.launchVideo(item, this.fs, this.settings);
-      if (result.cancelled) return;
-      if (result.launched && !result.needsHandoffDialog) {
-        this.showToast(`Sent "${item.name}" to ${result.app.name}`);
-        return;
-      }
-      this.openVideoHandoffDialog(result);
-    } finally {
-      setTimeout(() => {
-        this._videoLaunchBusy = false;
-      }, 400);
+  _appendNextImageChunk(gridEl, sentinelEl) {
+    if (!gridEl) return;
+    const files = this._activeSortedFiles;
+    const start = this._renderedCount;
+    const end = Math.min(files.length, start + CHUNK_SIZE);
+    if (start >= end) {
+      if (sentinelEl) sentinelEl.style.display = 'none';
+      this._cleanupChunkObserver();
+      return;
     }
-  }
 
-  openVideoHandoffDialog(result) {
-    this.activeModal = 'video-handoff';
-    this.modalRootEl.classList.add('modal--open', 'modal--center');
-    this.modalRootEl.setAttribute('aria-hidden', 'false');
+    const frag = document.createDocumentFragment();
+    for (let idx = start; idx < end; idx++) {
+      const file = files[idx];
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'media-card';
+      card.dataset.mediaIdx = String(idx);
+      card.setAttribute('aria-label', `View image: ${file.name}`);
 
-    const { item, app, reason, fileUrl } = result;
-    this.modalRootEl.innerHTML = `
-      <div class="dialog-card" role="dialog" aria-modal="true" aria-labelledby="handoff-title">
-        <div class="panel-header">
-          <h2 class="panel-title" id="handoff-title">External Video Launch</h2>
-          <button type="button" class="icon-btn" id="close-modal-btn" aria-label="Close dialog">${icons.close(18)}</button>
+      const badgeHtml =
+        file.ext === 'gif'
+          ? '<span class="type-badge type-badge--gif">GIF</span>'
+          : `<span class="type-badge">${escapeHtml(file.ext)}</span>`;
+
+      const dimsText = file.width && file.height ? `${file.width}×${file.height}` : '';
+      const sizeText = formatFileSize(file.size);
+
+      card.innerHTML = `
+        <div class="media-thumb-box">
+          <img
+            class="media-thumb-img"
+            alt="${escapeHtml(file.name)}"
+            decoding="async"
+          />
+          <div class="media-badge-row">${badgeHtml}</div>
         </div>
-        <div class="panel-body">
-          <div class="setting-group">
-            <div class="setting-label">${escapeHtml(item.name)}</div>
-            <div class="setting-help">${escapeHtml(reason)}</div>
-          </div>
-
-          <div class="setting-group">
-            <div class="setting-row">
-              <div>
-                <div class="setting-label">Configured Viewer</div>
-                <div class="setting-help">${escapeHtml(app.name)} (${escapeHtml(app.category)})</div>
-              </div>
-              <button type="button" class="pill-btn" id="handoff-change-app-btn">Change App</button>
+        ${
+          this.settings.showFilenames
+            ? `
+          <div class="media-card-caption">
+            <div class="media-card-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</div>
+            <div class="media-card-sub">
+              <span>${escapeHtml(dimsText || file.ext.toUpperCase())}</span>
+              <span class="media-size-slot">${escapeHtml(sizeText)}</span>
             </div>
           </div>
+        `
+            : ''
+        }
+      `;
 
-          <div class="inline-row" style="justify-content:flex-end;flex-wrap:wrap;">
-            ${
-              fileUrl && !item.isDemoVideo
-                ? `<a class="pill-btn" href="${escapeHtml(fileUrl)}" target="_blank" rel="noopener noreferrer">Open in New Tab</a>
-                   <a class="pill-btn pill-btn--accent" href="${escapeHtml(fileUrl)}" download="${escapeHtml(item.name)}">Save / Hand Off to OS</a>`
-                : `<button type="button" class="pill-btn pill-btn--accent" id="handoff-ok-btn">Got It</button>`
-            }
-          </div>
-        </div>
-      </div>
-    `;
+      const imgEl = card.querySelector('.media-thumb-img');
+      const sizeSlot = card.querySelector('.media-size-slot');
 
-    this.modalRootEl.onclick = (e) => {
-      if (e.target === this.modalRootEl) this.closeModal();
-    };
-    this.modalRootEl.querySelector('#close-modal-btn').addEventListener('click', () => this.closeModal());
-    this.modalRootEl.querySelector('#handoff-ok-btn')?.addEventListener('click', () => this.closeModal());
-    this.modalRootEl.querySelector('#handoff-change-app-btn').addEventListener('click', () => {
-      this.openSettingsModal('video-section');
-    });
+      card.addEventListener('click', () => {
+        this.viewer.open(this._activeSortedFiles, idx, this.settings);
+      });
+
+      frag.appendChild(card);
+
+      this.thumbnailer.observeCard(card, file, imgEl, (resolvedSize) => {
+        if (sizeSlot && resolvedSize && !sizeSlot.textContent) {
+          sizeSlot.textContent = formatFileSize(resolvedSize);
+        }
+      });
+    }
+
+    gridEl.appendChild(frag);
+    this._renderedCount = end;
+
+    if (this._renderedCount >= files.length) {
+      if (sentinelEl) sentinelEl.style.display = 'none';
+      this._cleanupChunkObserver();
+    }
   }
 
   // =========================================================================
@@ -1096,7 +1159,6 @@ class PwaViewerApp {
 
   closeModal() {
     this.activeModal = null;
-    this.showAddAppForm = false;
     this.modalRootEl.classList.remove('modal--open', 'modal--center');
     this.modalRootEl.setAttribute('aria-hidden', 'true');
     this.modalRootEl.innerHTML = '';
@@ -1245,22 +1307,7 @@ class PwaViewerApp {
             </div>
           </section>
 
-          <!-- 4. EXTERNAL VIDEO VIEWER -->
-          <section class="setting-group" id="video-section">
-            <div class="setting-row">
-              <h3 class="setting-group-title" style="margin:0;">External Video Viewer</h3>
-              <button type="button" class="pill-btn" id="scan-apps-btn" style="height:28px;font-size:11.5px;padding:0 9px;">
-                Detect Installed Apps
-              </button>
-            </div>
-            <div class="setting-help">
-              Video files show in the gallery (excluded from the image viewer) and play in your chosen external app or PWA.
-            </div>
-
-            <div id="video-apps-dynamic"></div>
-          </section>
-
-          <!-- 5. STARTUP FOLDER -->
+          <!-- 4. STARTUP FOLDER -->
           <section class="setting-group">
             <h3 class="setting-group-title">Startup Folder</h3>
             <div class="option-grid">
@@ -1288,7 +1335,7 @@ class PwaViewerApp {
                 ${escapeHtml(defaultFolderLabel)}
               </div>
               <div class="inline-row" style="flex-wrap:wrap;margin-top:4px;">
-                <button type="button" class="pill-btn" id="set-current-startup-btn" title="Set to ${escapeHtml(currentFolderLabel)}">
+                <button type="button" class="pill-btn" id="set-current-startup-btn" ${this.currentRootId ? '' : 'disabled'} title="Set to ${escapeHtml(currentFolderLabel)}">
                   ${icons.home(14)} Use Current Folder
                 </button>
                 <button type="button" class="pill-btn" id="browse-startup-folder-btn">
@@ -1298,7 +1345,7 @@ class PwaViewerApp {
             </div>
           </section>
 
-          <!-- 6. GALLERY DISPLAY -->
+          <!-- 5. GALLERY DISPLAY & DEMO FOLDERS -->
           <section class="setting-group">
             <h3 class="setting-group-title">Gallery Display</h3>
             <div class="setting-row">
@@ -1323,12 +1370,17 @@ class PwaViewerApp {
                 <span class="switch-track"></span>
               </label>
             </div>
+            <div class="setting-row" id="restore-demos-row" ${this.fs.hasDismissedDemoRoots() ? '' : 'hidden'}>
+              <div>
+                <div class="setting-label">Demo folders removed</div>
+                <div class="setting-help">Bring back Sample Library &amp; USB Drive (Demo) in the sidebar.</div>
+              </div>
+              <button type="button" class="pill-btn" id="settings-restore-demos-btn">Restore Demos</button>
+            </div>
           </section>
         </div>
       </aside>
     `;
-
-    this._renderVideoAppsSection();
 
     this.modalRootEl.onclick = (e) => {
       if (e.target === this.modalRootEl) this.closeModal();
@@ -1363,7 +1415,7 @@ class PwaViewerApp {
     this.modalRootEl.querySelector('#request-sensor-perm-btn')?.addEventListener('click', async () => {
       const ok = await this.orientation.requestSensorPermission();
       this.showToast(ok ? 'Accelerometer permission granted.' : 'Sensor permission denied.');
-      this._syncSettingsModal(false);
+      this._syncSettingsModal();
     });
 
     // Desktop orientation simulator buttons
@@ -1375,23 +1427,8 @@ class PwaViewerApp {
           this.updateSettings({ ignoreOrientationLock: true, autoDetectOrientation: true });
         }
         this.orientation.setSimulatedAngle(val);
-        this._syncSettingsModal(false);
+        this._syncSettingsModal();
       });
-    });
-
-    // Video app detection
-    this.modalRootEl.querySelector('#scan-apps-btn').addEventListener('click', async () => {
-      const res = await this.videoLauncher.scanInstalledApps();
-      if (!res.supported) {
-        this.showToast(
-          'Browser restricts silent app enumeration; use System App Chooser or add custom PWAs/protocols.'
-        );
-      } else if (!res.apps.length) {
-        this.showToast('No related installed PWAs reported. Use System App Chooser or add a custom PWA.');
-      } else {
-        this.showToast(`Detected ${res.apps.length} installed compatible app(s).`);
-      }
-      this._renderVideoAppsSection();
     });
 
     // Startup folder controls
@@ -1401,6 +1438,7 @@ class PwaViewerApp {
       });
     });
     this.modalRootEl.querySelector('#set-current-startup-btn').addEventListener('click', () => {
+      if (!this.currentRootId) return;
       const label = this.getFolderDisplayLabel(this.currentRootId, this.currentPath);
       this.updateSettings({
         startupMode: 'default-folder',
@@ -1450,111 +1488,8 @@ class PwaViewerApp {
     this.modalRootEl.querySelector('#toggle-show-hidden').addEventListener('change', (e) => {
       this.updateSettings({ showHiddenFiles: e.target.checked });
     });
-  }
-
-  _renderVideoAppsSection() {
-    const container = this.modalRootEl.querySelector('#video-apps-dynamic');
-    if (!container) return;
-    const s = this.settings;
-    const allVideoApps = this.videoLauncher.getAllApps(s.customVideoApps);
-
-    container.innerHTML = `
-      <div class="video-app-list">
-        ${allVideoApps
-          .map(
-            (app) => `
-          <div class="video-app-item ${s.externalVideoAppId === app.id ? 'video-app-item--selected' : ''}" data-select-video-app="${escapeHtml(app.id)}" role="button" tabindex="0">
-            <div class="video-app-meta">
-              <div class="video-app-name">
-                <span>${escapeHtml(app.name)}</span>
-                <span class="drive-badge">${escapeHtml(app.category)}</span>
-              </div>
-              <div class="video-app-sub">${escapeHtml(app.description || app.urlTemplate || '')}</div>
-            </div>
-            ${
-              !app.builtin && !app.detected
-                ? `<button type="button" class="icon-btn" data-delete-video-app="${escapeHtml(app.id)}" title="Remove custom app" aria-label="Remove ${escapeHtml(app.name)}" style="width:30px;height:30px;">${icons.trash(14)}</button>`
-                : `<span class="video-app-check-slot" style="color:var(--accent);display:inline-flex;">${s.externalVideoAppId === app.id ? icons.check(16) : ''}</span>`
-            }
-          </div>
-        `
-          )
-          .join('')}
-      </div>
-
-      <div style="margin-top:10px;">
-        ${
-          this.showAddAppForm
-            ? `
-          <form class="inline-form" id="add-video-app-form">
-            <input type="text" class="field-input" id="custom-app-name" placeholder="App or PWA name (e.g. Nova Video PWA)" required />
-            <select class="field-select" id="custom-app-mode">
-              <option value="pwa-url">Installed PWA / Web App URL</option>
-              <option value="protocol">Custom App Protocol Scheme (e.g. vlc://)</option>
-            </select>
-            <input type="text" class="field-input" id="custom-app-template" placeholder="URL or scheme template (use {url} or {name})" required />
-            <div class="inline-row" style="justify-content:flex-end;">
-              <button type="button" class="pill-btn" id="cancel-add-app-btn">Cancel</button>
-              <button type="submit" class="pill-btn pill-btn--accent">Save Viewer</button>
-            </div>
-          </form>
-        `
-            : `
-          <button type="button" class="pill-btn" id="show-add-app-btn" style="justify-content:center;width:100%;">
-            ${icons.plus(15)} Add Custom App or PWA
-          </button>
-        `
-        }
-      </div>
-    `;
-
-    container.querySelectorAll('[data-select-video-app]').forEach((row) => {
-      row.addEventListener('click', (e) => {
-        if (e.target.closest('[data-delete-video-app]')) return;
-        this.updateSettings({ externalVideoAppId: row.dataset.selectVideoApp });
-      });
-    });
-
-    container.querySelectorAll('[data-delete-video-app]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const id = btn.dataset.deleteVideoApp;
-        const nextCustom = (this.settings.customVideoApps || []).filter((a) => a.id !== id);
-        const nextSelected =
-          this.settings.externalVideoAppId === id ? 'system-chooser' : this.settings.externalVideoAppId;
-        this.updateSettings({ customVideoApps: nextCustom, externalVideoAppId: nextSelected });
-      });
-    });
-
-    container.querySelector('#show-add-app-btn')?.addEventListener('click', () => {
-      this.showAddAppForm = true;
-      this._renderVideoAppsSection();
-    });
-    container.querySelector('#cancel-add-app-btn')?.addEventListener('click', () => {
-      this.showAddAppForm = false;
-      this._renderVideoAppsSection();
-    });
-    container.querySelector('#add-video-app-form')?.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const name = container.querySelector('#custom-app-name').value.trim();
-      const mode = container.querySelector('#custom-app-mode').value;
-      const urlTemplate = container.querySelector('#custom-app-template').value.trim();
-      if (!name || !urlTemplate) return;
-      const newApp = {
-        id: `custom-${Date.now()}`,
-        name,
-        category: mode === 'pwa-url' ? 'Custom PWA' : 'Custom App',
-        description: urlTemplate,
-        mode,
-        urlTemplate,
-        builtin: false,
-      };
-      this.showAddAppForm = false;
-      this.updateSettings({
-        customVideoApps: [...(this.settings.customVideoApps || []), newApp],
-        externalVideoAppId: newApp.id,
-      });
-      this.showToast(`Added "${name}" as external video viewer.`);
+    this.modalRootEl.querySelector('#settings-restore-demos-btn')?.addEventListener('click', () => {
+      this.restoreDemos();
     });
   }
 
@@ -1562,7 +1497,7 @@ class PwaViewerApp {
    * Synchronizes every Settings control in-place without destroying the panel DOM
    * or resetting scroll position.
    */
-  _syncSettingsModal(rebuildVideoApps = false) {
+  _syncSettingsModal() {
     if (this.activeModal !== 'settings') return;
     const s = this.settings;
     const orient = this.orientation.getState();
@@ -1618,16 +1553,8 @@ class PwaViewerApp {
         this.getFolderDisplayLabel(s.defaultStartupFolder?.rootId, s.defaultStartupFolder?.path);
     }
 
-    if (rebuildVideoApps) {
-      this._renderVideoAppsSection();
-    } else {
-      this.modalRootEl.querySelectorAll('[data-select-video-app]').forEach((row) => {
-        const selected = row.dataset.selectVideoApp === s.externalVideoAppId;
-        row.classList.toggle('video-app-item--selected', selected);
-        const checkSlot = row.querySelector('.video-app-check-slot');
-        if (checkSlot) checkSlot.innerHTML = selected ? icons.check(16) : '';
-      });
-    }
+    const restoreRow = this.modalRootEl.querySelector('#restore-demos-row');
+    if (restoreRow) restoreRow.hidden = !this.fs.hasDismissedDemoRoots();
   }
 }
 
