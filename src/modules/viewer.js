@@ -75,7 +75,15 @@ export class ImageViewer {
     this._lastTapTime = 0;
     this._gestureMoved = false;
 
+    // Smooth keyboard scroll physics state (vertical mode)
+    this._heldKeyDir = 0; // -1 = ArrowUp, 1 = ArrowDown, 0 = none
+    this._kbScrollVel = 0;
+    this._kbScrollRaf = 0;
+    this._kbLastTs = 0;
+
     this._boundKeyDown = this._onKeyDown.bind(this);
+    this._boundKeyUp = this._onKeyUp.bind(this);
+    this._boundWindowBlur = this._stopKeyboardScroll.bind(this);
     this._boundResize = this._onResize.bind(this);
   }
 
@@ -91,12 +99,15 @@ export class ImageViewer {
     this.zoomScale = 1;
     this.panX = 0;
     this.panY = 0;
+    this._stopKeyboardScroll();
 
     this.rootEl.classList.add('viewer--open');
     this.rootEl.classList.remove('viewer--hud-hidden');
     this.rootEl.setAttribute('aria-hidden', 'false');
 
     window.addEventListener('keydown', this._boundKeyDown);
+    window.addEventListener('keyup', this._boundKeyUp);
+    window.addEventListener('blur', this._boundWindowBlur);
     window.addEventListener('resize', this._boundResize);
 
     this._renderShell();
@@ -105,8 +116,11 @@ export class ImageViewer {
   close() {
     if (!this.isOpen) return;
     this.isOpen = false;
+    this._stopKeyboardScroll();
     this._cleanupObservers();
     window.removeEventListener('keydown', this._boundKeyDown);
+    window.removeEventListener('keyup', this._boundKeyUp);
+    window.removeEventListener('blur', this._boundWindowBlur);
     window.removeEventListener('resize', this._boundResize);
 
     if (document.fullscreenElement) {
@@ -969,8 +983,62 @@ export class ImageViewer {
     this._relayoutCurrentMode();
   }
 
+  _stopKeyboardScroll() {
+    this._heldKeyDir = 0;
+    this._kbScrollVel = 0;
+    this._kbLastTs = 0;
+    if (this._kbScrollRaf) {
+      cancelAnimationFrame(this._kbScrollRaf);
+      this._kbScrollRaf = 0;
+    }
+  }
+
+  _ensureKeyboardScrollLoop() {
+    if (this._kbScrollRaf) return;
+    this._kbLastTs = performance.now();
+
+    const step = (now) => {
+      if (!this.isOpen || !this._vScrollEl || this.settings.viewerNavigationMode !== 'vertical') {
+        this._stopKeyboardScroll();
+        return;
+      }
+
+      const dt = Math.min(0.05, Math.max(0.001, (now - this._kbLastTs) / 1000));
+      this._kbLastTs = now;
+
+      if (this._heldKeyDir !== 0) {
+        // Smoothly accelerate toward comfortable continuous glide speed
+        const targetVel = this._heldKeyDir * 1150;
+        const accelFactor = 1 - Math.exp(-9 * dt);
+        this._kbScrollVel += (targetVel - this._kbScrollVel) * accelFactor;
+      } else {
+        // Soft deceleration / coast to a stop after releasing the arrow key
+        this._kbScrollVel *= Math.exp(-11 * dt);
+      }
+
+      if (Math.abs(this._kbScrollVel) > 12) {
+        this._vScrollEl.scrollTop += this._kbScrollVel * dt;
+        this._kbScrollRaf = requestAnimationFrame(step);
+      } else {
+        this._kbScrollVel = 0;
+        this._kbScrollRaf = 0;
+      }
+    };
+
+    this._kbScrollRaf = requestAnimationFrame(step);
+  }
+
+  _onKeyUp(e) {
+    if (e.key === 'ArrowDown' && this._heldKeyDir === 1) {
+      this._heldKeyDir = 0;
+    } else if (e.key === 'ArrowUp' && this._heldKeyDir === -1) {
+      this._heldKeyDir = 0;
+    }
+  }
+
   _onKeyDown(e) {
     if (!this.isOpen) return;
+    if (document.getElementById('modal-root')?.classList.contains('modal--open')) return;
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
 
     if (e.key === 'Escape') {
@@ -1012,7 +1080,23 @@ export class ImageViewer {
         this.goHorizontal(-1);
       }
     } else if (this._vScrollEl) {
-      if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const dir = e.key === 'ArrowDown' ? 1 : -1;
+        this._heldKeyDir = dir;
+        if (!e.repeat) {
+          // Give a gentle smooth impulse on tap (~130px glide) without jumping to next photo
+          const tapImpulse = 520;
+          if (Math.sign(this._kbScrollVel) !== dir || Math.abs(this._kbScrollVel) < tapImpulse) {
+            this._kbScrollVel = dir * tapImpulse;
+          }
+        }
+        this._ensureKeyboardScrollLoop();
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        const delta = (e.shiftKey ? -1 : 1) * Math.round(this._vScrollEl.clientHeight * 0.72);
+        this._vScrollEl.scrollBy({ top: delta, behavior: 'smooth' });
+      } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
         e.preventDefault();
         if (this.currentIndex < this.images.length - 1) {
           this._scrollToVerticalIndex(this.currentIndex + 1, 'smooth');

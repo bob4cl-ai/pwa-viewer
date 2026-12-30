@@ -159,6 +159,11 @@ class PwaViewerApp {
 
   _bindGlobalShortcuts() {
     window.addEventListener('keydown', (e) => {
+      if (this.activeModal && e.key === 'Escape') {
+        e.preventDefault();
+        this.closeModal();
+        return;
+      }
       if (this.viewer.isOpen || this.activeModal) return;
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
       if (e.key === 'Backspace' || (e.altKey && e.key === 'ArrowUp')) {
@@ -186,13 +191,19 @@ class PwaViewerApp {
     if ('showHiddenFiles' in patch) {
       this.treeChildrenCache.clear();
       this.navigate(this.currentRootId, this.currentPath, { interactive: false });
-    } else {
+    } else if (
+      'gridDensity' in patch ||
+      'sortBy' in patch ||
+      'showFilenames' in patch ||
+      'externalVideoAppId' in patch ||
+      'customVideoApps' in patch
+    ) {
       this._renderGallery();
       this._renderTopbar();
     }
 
     if (this.activeModal === 'settings') {
-      this._renderSettingsModal();
+      this._syncSettingsModal('customVideoApps' in patch);
     }
   }
 
@@ -200,10 +211,7 @@ class PwaViewerApp {
     this._renderSidebarFooter(state);
     this.viewer.onOrientationUpdated();
     if (this.activeModal === 'settings') {
-      const telemetryEl = this.modalRootEl.querySelector('#sensor-live-telemetry');
-      if (telemetryEl) {
-        telemetryEl.textContent = `OS: ${state.osAngle}° · Physical: ${state.physicalAngle}° · Override: ${state.appliedForcedAngle}°`;
-      }
+      this._syncSettingsModal(false);
     }
   }
 
@@ -1066,14 +1074,14 @@ class PwaViewerApp {
   }
 
   // =========================================================================
-  // SETTINGS DRAWER
+  // SETTINGS DRAWER (Mounts once; updates controls in-place without scroll jump)
   // =========================================================================
   openSettingsModal(scrollToId = null) {
     this.activeModal = 'settings';
     this.modalRootEl.classList.remove('modal--center');
     this.modalRootEl.classList.add('modal--open');
     this.modalRootEl.setAttribute('aria-hidden', 'false');
-    this._renderSettingsModal();
+    this._mountSettingsModal();
 
     if (scrollToId) {
       requestAnimationFrame(() => {
@@ -1091,10 +1099,9 @@ class PwaViewerApp {
     this.modalRootEl.onclick = null;
   }
 
-  _renderSettingsModal() {
+  _mountSettingsModal() {
     const s = this.settings;
     const orient = this.orientation.getState();
-    const allVideoApps = this.videoLauncher.getAllApps(s.customVideoApps);
     const currentFolderLabel = this.getFolderDisplayLabel(this.currentRootId, this.currentPath);
     const defaultFolderLabel =
       s.defaultStartupFolder?.label ||
@@ -1109,7 +1116,7 @@ class PwaViewerApp {
           </button>
         </div>
 
-        <div class="panel-body">
+        <div class="panel-body" id="settings-panel-body">
           <!-- 1. DEFAULT ZOOM MODE -->
           <section class="setting-group">
             <h3 class="setting-group-title">Default Image Zoom</h3>
@@ -1203,17 +1210,15 @@ class PwaViewerApp {
 
             <div class="sensor-card">
               <div class="sensor-telemetry">
-                <span>${orient.hasHardwareSensor ? `Sensor: ${orient.sensorSource}` : 'Hardware sensor: Not detected'}</span>
-                <span>${orient.orientationLabel}</span>
+                <span id="sensor-status-source">${orient.hasHardwareSensor ? `Sensor: ${orient.sensorSource}` : 'Hardware sensor: Not detected'}</span>
+                <span id="sensor-status-label">${orient.orientationLabel}</span>
               </div>
               <div class="sensor-telemetry" id="sensor-live-telemetry">
                 OS: ${orient.osAngle}° · Physical: ${orient.physicalAngle}° · Override: ${orient.appliedForcedAngle}°
               </div>
-              ${
-                this.orientation.needsExplicitPermission()
-                  ? `<button type="button" class="pill-btn pill-btn--accent" id="request-sensor-perm-btn">Enable Motion Sensor Permission</button>`
-                  : ''
-              }
+              <div id="sensor-perm-slot" ${this.orientation.needsExplicitPermission() ? '' : 'hidden'}>
+                <button type="button" class="pill-btn pill-btn--accent" id="request-sensor-perm-btn">Enable Motion Sensor Permission</button>
+              </div>
               <div class="setting-help" style="margin-top:2px;">Simulate physical rotation (test override on desktop):</div>
               <div class="angle-btn-row">
                 ${[
@@ -1248,53 +1253,7 @@ class PwaViewerApp {
               Video files show in the gallery (excluded from the image viewer) and play in your chosen external app or PWA.
             </div>
 
-            <div class="video-app-list">
-              ${allVideoApps
-                .map(
-                  (app) => `
-                <div class="video-app-item ${s.externalVideoAppId === app.id ? 'video-app-item--selected' : ''}" data-select-video-app="${escapeHtml(app.id)}" role="button" tabindex="0">
-                  <div class="video-app-meta">
-                    <div class="video-app-name">
-                      <span>${escapeHtml(app.name)}</span>
-                      <span class="drive-badge">${escapeHtml(app.category)}</span>
-                    </div>
-                    <div class="video-app-sub">${escapeHtml(app.description || app.urlTemplate || '')}</div>
-                  </div>
-                  ${
-                    !app.builtin && !app.detected
-                      ? `<button type="button" class="icon-btn" data-delete-video-app="${escapeHtml(app.id)}" title="Remove custom app" aria-label="Remove ${escapeHtml(app.name)}" style="width:30px;height:30px;">${icons.trash(14)}</button>`
-                      : s.externalVideoAppId === app.id
-                        ? `<span style="color:var(--accent);display:inline-flex;">${icons.check(16)}</span>`
-                        : ''
-                  }
-                </div>
-              `
-                )
-                .join('')}
-            </div>
-
-            ${
-              this.showAddAppForm
-                ? `
-              <form class="inline-form" id="add-video-app-form">
-                <input type="text" class="field-input" id="custom-app-name" placeholder="App or PWA name (e.g. Nova Video PWA)" required />
-                <select class="field-select" id="custom-app-mode">
-                  <option value="pwa-url">Installed PWA / Web App URL</option>
-                  <option value="protocol">Custom App Protocol Scheme (e.g. vlc://)</option>
-                </select>
-                <input type="text" class="field-input" id="custom-app-template" placeholder="URL or scheme template (use {url} or {name})" required />
-                <div class="inline-row" style="justify-content:flex-end;">
-                  <button type="button" class="pill-btn" id="cancel-add-app-btn">Cancel</button>
-                  <button type="submit" class="pill-btn pill-btn--accent">Save Viewer</button>
-                </div>
-              </form>
-            `
-                : `
-              <button type="button" class="pill-btn" id="show-add-app-btn" style="justify-content:center;">
-                ${icons.plus(15)} Add Custom App or PWA
-              </button>
-            `
-            }
+            <div id="video-apps-dynamic"></div>
           </section>
 
           <!-- 5. STARTUP FOLDER -->
@@ -1321,7 +1280,7 @@ class PwaViewerApp {
 
             <div class="sensor-card">
               <div class="setting-label" style="font-size:12.5px;">Default Startup Folder Path</div>
-              <div class="setting-help" style="font-family:var(--font-mono);font-size:11.5px;word-break:break-all;">
+              <div class="setting-help" id="startup-default-path" style="font-family:var(--font-mono);font-size:11.5px;word-break:break-all;">
                 ${escapeHtml(defaultFolderLabel)}
               </div>
               <div class="inline-row" style="flex-wrap:wrap;margin-top:4px;">
@@ -1365,6 +1324,8 @@ class PwaViewerApp {
       </aside>
     `;
 
+    this._renderVideoAppsSection();
+
     this.modalRootEl.onclick = (e) => {
       if (e.target === this.modalRootEl) this.closeModal();
     };
@@ -1398,7 +1359,7 @@ class PwaViewerApp {
     this.modalRootEl.querySelector('#request-sensor-perm-btn')?.addEventListener('click', async () => {
       const ok = await this.orientation.requestSensorPermission();
       this.showToast(ok ? 'Accelerometer permission granted.' : 'Sensor permission denied.');
-      this._renderSettingsModal();
+      this._syncSettingsModal(false);
     });
 
     // Desktop orientation simulator buttons
@@ -1410,11 +1371,11 @@ class PwaViewerApp {
           this.updateSettings({ ignoreOrientationLock: true, autoDetectOrientation: true });
         }
         this.orientation.setSimulatedAngle(val);
-        this._renderSettingsModal();
+        this._syncSettingsModal(false);
       });
     });
 
-    // Video app selection & detection
+    // Video app detection
     this.modalRootEl.querySelector('#scan-apps-btn').addEventListener('click', async () => {
       const res = await this.videoLauncher.scanInstalledApps();
       if (!res.supported) {
@@ -1426,56 +1387,7 @@ class PwaViewerApp {
       } else {
         this.showToast(`Detected ${res.apps.length} installed compatible app(s).`);
       }
-      this._renderSettingsModal();
-    });
-
-    this.modalRootEl.querySelectorAll('[data-select-video-app]').forEach((row) => {
-      row.addEventListener('click', (e) => {
-        if (e.target.closest('[data-delete-video-app]')) return;
-        this.updateSettings({ externalVideoAppId: row.dataset.selectVideoApp });
-      });
-    });
-
-    this.modalRootEl.querySelectorAll('[data-delete-video-app]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const id = btn.dataset.deleteVideoApp;
-        const nextCustom = (this.settings.customVideoApps || []).filter((a) => a.id !== id);
-        const nextSelected =
-          this.settings.externalVideoAppId === id ? 'system-chooser' : this.settings.externalVideoAppId;
-        this.updateSettings({ customVideoApps: nextCustom, externalVideoAppId: nextSelected });
-      });
-    });
-
-    this.modalRootEl.querySelector('#show-add-app-btn')?.addEventListener('click', () => {
-      this.showAddAppForm = true;
-      this._renderSettingsModal();
-    });
-    this.modalRootEl.querySelector('#cancel-add-app-btn')?.addEventListener('click', () => {
-      this.showAddAppForm = false;
-      this._renderSettingsModal();
-    });
-    this.modalRootEl.querySelector('#add-video-app-form')?.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const name = this.modalRootEl.querySelector('#custom-app-name').value.trim();
-      const mode = this.modalRootEl.querySelector('#custom-app-mode').value;
-      const urlTemplate = this.modalRootEl.querySelector('#custom-app-template').value.trim();
-      if (!name || !urlTemplate) return;
-      const newApp = {
-        id: `custom-${Date.now()}`,
-        name,
-        category: mode === 'pwa-url' ? 'Custom PWA' : 'Custom App',
-        description: urlTemplate,
-        mode,
-        urlTemplate,
-        builtin: false,
-      };
-      this.showAddAppForm = false;
-      this.updateSettings({
-        customVideoApps: [...(this.settings.customVideoApps || []), newApp],
-        externalVideoAppId: newApp.id,
-      });
-      this.showToast(`Added "${name}" as external video viewer.`);
+      this._renderVideoAppsSection();
     });
 
     // Startup folder controls
@@ -1485,15 +1397,16 @@ class PwaViewerApp {
       });
     });
     this.modalRootEl.querySelector('#set-current-startup-btn').addEventListener('click', () => {
+      const label = this.getFolderDisplayLabel(this.currentRootId, this.currentPath);
       this.updateSettings({
         startupMode: 'default-folder',
         defaultStartupFolder: {
           rootId: this.currentRootId,
           path: [...this.currentPath],
-          label: currentFolderLabel,
+          label,
         },
       });
-      this.showToast(`Default startup folder set to "${currentFolderLabel}".`);
+      this.showToast(`Default startup folder set to "${label}".`);
     });
     this.modalRootEl.querySelector('#browse-startup-folder-btn').addEventListener('click', async () => {
       if (this.fs.fsaSupported) {
@@ -1533,6 +1446,184 @@ class PwaViewerApp {
     this.modalRootEl.querySelector('#toggle-show-hidden').addEventListener('change', (e) => {
       this.updateSettings({ showHiddenFiles: e.target.checked });
     });
+  }
+
+  _renderVideoAppsSection() {
+    const container = this.modalRootEl.querySelector('#video-apps-dynamic');
+    if (!container) return;
+    const s = this.settings;
+    const allVideoApps = this.videoLauncher.getAllApps(s.customVideoApps);
+
+    container.innerHTML = `
+      <div class="video-app-list">
+        ${allVideoApps
+          .map(
+            (app) => `
+          <div class="video-app-item ${s.externalVideoAppId === app.id ? 'video-app-item--selected' : ''}" data-select-video-app="${escapeHtml(app.id)}" role="button" tabindex="0">
+            <div class="video-app-meta">
+              <div class="video-app-name">
+                <span>${escapeHtml(app.name)}</span>
+                <span class="drive-badge">${escapeHtml(app.category)}</span>
+              </div>
+              <div class="video-app-sub">${escapeHtml(app.description || app.urlTemplate || '')}</div>
+            </div>
+            ${
+              !app.builtin && !app.detected
+                ? `<button type="button" class="icon-btn" data-delete-video-app="${escapeHtml(app.id)}" title="Remove custom app" aria-label="Remove ${escapeHtml(app.name)}" style="width:30px;height:30px;">${icons.trash(14)}</button>`
+                : `<span class="video-app-check-slot" style="color:var(--accent);display:inline-flex;">${s.externalVideoAppId === app.id ? icons.check(16) : ''}</span>`
+            }
+          </div>
+        `
+          )
+          .join('')}
+      </div>
+
+      <div style="margin-top:10px;">
+        ${
+          this.showAddAppForm
+            ? `
+          <form class="inline-form" id="add-video-app-form">
+            <input type="text" class="field-input" id="custom-app-name" placeholder="App or PWA name (e.g. Nova Video PWA)" required />
+            <select class="field-select" id="custom-app-mode">
+              <option value="pwa-url">Installed PWA / Web App URL</option>
+              <option value="protocol">Custom App Protocol Scheme (e.g. vlc://)</option>
+            </select>
+            <input type="text" class="field-input" id="custom-app-template" placeholder="URL or scheme template (use {url} or {name})" required />
+            <div class="inline-row" style="justify-content:flex-end;">
+              <button type="button" class="pill-btn" id="cancel-add-app-btn">Cancel</button>
+              <button type="submit" class="pill-btn pill-btn--accent">Save Viewer</button>
+            </div>
+          </form>
+        `
+            : `
+          <button type="button" class="pill-btn" id="show-add-app-btn" style="justify-content:center;width:100%;">
+            ${icons.plus(15)} Add Custom App or PWA
+          </button>
+        `
+        }
+      </div>
+    `;
+
+    container.querySelectorAll('[data-select-video-app]').forEach((row) => {
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('[data-delete-video-app]')) return;
+        this.updateSettings({ externalVideoAppId: row.dataset.selectVideoApp });
+      });
+    });
+
+    container.querySelectorAll('[data-delete-video-app]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.deleteVideoApp;
+        const nextCustom = (this.settings.customVideoApps || []).filter((a) => a.id !== id);
+        const nextSelected =
+          this.settings.externalVideoAppId === id ? 'system-chooser' : this.settings.externalVideoAppId;
+        this.updateSettings({ customVideoApps: nextCustom, externalVideoAppId: nextSelected });
+      });
+    });
+
+    container.querySelector('#show-add-app-btn')?.addEventListener('click', () => {
+      this.showAddAppForm = true;
+      this._renderVideoAppsSection();
+    });
+    container.querySelector('#cancel-add-app-btn')?.addEventListener('click', () => {
+      this.showAddAppForm = false;
+      this._renderVideoAppsSection();
+    });
+    container.querySelector('#add-video-app-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const name = container.querySelector('#custom-app-name').value.trim();
+      const mode = container.querySelector('#custom-app-mode').value;
+      const urlTemplate = container.querySelector('#custom-app-template').value.trim();
+      if (!name || !urlTemplate) return;
+      const newApp = {
+        id: `custom-${Date.now()}`,
+        name,
+        category: mode === 'pwa-url' ? 'Custom PWA' : 'Custom App',
+        description: urlTemplate,
+        mode,
+        urlTemplate,
+        builtin: false,
+      };
+      this.showAddAppForm = false;
+      this.updateSettings({
+        customVideoApps: [...(this.settings.customVideoApps || []), newApp],
+        externalVideoAppId: newApp.id,
+      });
+      this.showToast(`Added "${name}" as external video viewer.`);
+    });
+  }
+
+  /**
+   * Synchronizes every Settings control in-place without destroying the panel DOM
+   * or resetting scroll position.
+   */
+  _syncSettingsModal(rebuildVideoApps = false) {
+    if (this.activeModal !== 'settings') return;
+    const s = this.settings;
+    const orient = this.orientation.getState();
+
+    this.modalRootEl.querySelectorAll('[data-set-zoom]').forEach((btn) => {
+      btn.classList.toggle('option-card--selected', btn.dataset.setZoom === s.defaultZoomMode);
+    });
+
+    this.modalRootEl.querySelectorAll('[data-set-nav]').forEach((btn) => {
+      btn.classList.toggle('option-card--selected', btn.dataset.setNav === s.viewerNavigationMode);
+    });
+
+    this.modalRootEl.querySelectorAll('[data-set-startup]').forEach((btn) => {
+      btn.classList.toggle('option-card--selected', btn.dataset.setStartup === s.startupMode);
+    });
+
+    const autoOrientEl = this.modalRootEl.querySelector('#toggle-auto-orient');
+    if (autoOrientEl) autoOrientEl.checked = Boolean(s.autoDetectOrientation);
+    const ignoreLockEl = this.modalRootEl.querySelector('#toggle-ignore-lock');
+    if (ignoreLockEl) ignoreLockEl.checked = Boolean(s.ignoreOrientationLock);
+    const showFilesEl = this.modalRootEl.querySelector('#toggle-show-filenames');
+    if (showFilesEl) showFilesEl.checked = Boolean(s.showFilenames);
+    const showHiddenEl = this.modalRootEl.querySelector('#toggle-show-hidden');
+    if (showHiddenEl) showHiddenEl.checked = Boolean(s.showHiddenFiles);
+    const densityEl = this.modalRootEl.querySelector('#setting-grid-density');
+    if (densityEl) densityEl.value = s.gridDensity;
+
+    const srcEl = this.modalRootEl.querySelector('#sensor-status-source');
+    if (srcEl) {
+      srcEl.textContent = orient.hasHardwareSensor
+        ? `Sensor: ${orient.sensorSource}`
+        : 'Hardware sensor: Not detected';
+    }
+    const labelEl = this.modalRootEl.querySelector('#sensor-status-label');
+    if (labelEl) labelEl.textContent = orient.orientationLabel;
+    const telemetryEl = this.modalRootEl.querySelector('#sensor-live-telemetry');
+    if (telemetryEl) {
+      telemetryEl.textContent = `OS: ${orient.osAngle}° · Physical: ${orient.physicalAngle}° · Override: ${orient.appliedForcedAngle}°`;
+    }
+    const permSlot = this.modalRootEl.querySelector('#sensor-perm-slot');
+    if (permSlot) permSlot.hidden = !this.orientation.needsExplicitPermission();
+
+    this.modalRootEl.querySelectorAll('[data-sim-angle]').forEach((btn) => {
+      const raw = btn.dataset.simAngle;
+      const val = raw === 'auto' ? null : Number(raw);
+      btn.classList.toggle('angle-btn--active', orient.simulatedAngle === val);
+    });
+
+    const startupPathEl = this.modalRootEl.querySelector('#startup-default-path');
+    if (startupPathEl) {
+      startupPathEl.textContent =
+        s.defaultStartupFolder?.label ||
+        this.getFolderDisplayLabel(s.defaultStartupFolder?.rootId, s.defaultStartupFolder?.path);
+    }
+
+    if (rebuildVideoApps) {
+      this._renderVideoAppsSection();
+    } else {
+      this.modalRootEl.querySelectorAll('[data-select-video-app]').forEach((row) => {
+        const selected = row.dataset.selectVideoApp === s.externalVideoAppId;
+        row.classList.toggle('video-app-item--selected', selected);
+        const checkSlot = row.querySelector('.video-app-check-slot');
+        if (checkSlot) checkSlot.innerHTML = selected ? icons.check(16) : '';
+      });
+    }
   }
 }
 
