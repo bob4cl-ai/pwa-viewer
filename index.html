@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover"
+    />
+    <title>PWA Viewer — Local & Removable Drive Media Gallery</title>
+    <meta
+      name="description"
+      content="PWA Viewer is a responsive Progressive Web App gallery for browsing local folders and removable drives, viewing images and animated GIFs with pinch-to-zoom, and launching videos in external apps."
+    />
+    <meta name="theme-color" content="#0d0f12" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="PWA Viewer" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+    <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="app-viewport-shell" class="viewport-shell" data-forced-angle="0">
+      <div id="app" class="app-root"></div>
+      <div id="viewer-root" class="viewer-root" aria-hidden="true"></div>
+      <div id="modal-root" class="modal-root" aria-hidden="true"></div>
+      <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="true"></div>
+    </div>
+    <!-- Hidden fallback folder picker for browsers without File System Access API -->
+    <input
+      type="file"
+      id="fallback-folder-input"
+      webkitdirectory
+      directory
+      multiple
+      hidden
+      aria-hidden="true"
+    />
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
