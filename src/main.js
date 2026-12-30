@@ -274,21 +274,42 @@ class PwaViewerApp {
     this.fallbackInput.click();
   }
 
-  async restoreDemos() {
-    const restored = this.fs.restoreDemoRoots();
-    if (!restored.length) return;
-    for (const demo of restored) {
-      this.expandedTreeKeys.add(demo.id);
-      await this._preloadTreeRoot(demo.id);
+  async setDemosVisible(visible) {
+    if (visible) {
+      const restored = this.fs.setDemoRootsVisible(true);
+      for (const demo of restored) {
+        this.expandedTreeKeys.add(demo.id);
+        await this._preloadTreeRoot(demo.id);
+      }
+      this._renderSidebarTree();
+      if (!this.currentRootId && restored.length) {
+        await this.navigate(restored[0].id, []);
+      }
+      if (this.activeModal === 'settings') {
+        this._syncSettingsModal();
+      }
+      this.showToast('Demo folders enabled.');
+      return;
     }
-    this._renderSidebarTree();
-    if (!this.currentRootId) {
-      await this.navigate(restored[0].id, []);
+
+    const activeRoot = this.currentRootId ? this.fs.getRootById(this.currentRootId) : null;
+    const wasOnDemo = activeRoot?.source === 'demo';
+    this.fs.setDemoRootsVisible(false);
+
+    if (wasOnDemo) {
+      const nextRoot = this.fs.getRoots()[0];
+      await this.navigate(nextRoot ? nextRoot.id : null, []);
+    } else {
+      this._renderSidebarTree();
     }
     if (this.activeModal === 'settings') {
       this._syncSettingsModal();
     }
-    this.showToast('Demo folders restored.');
+    this.showToast('Demo folders hidden.');
+  }
+
+  async restoreDemos() {
+    await this.setDemosVisible(true);
   }
 
   async _preloadTreeRoot(rootId) {
@@ -1370,12 +1391,15 @@ class PwaViewerApp {
                 <span class="switch-track"></span>
               </label>
             </div>
-            <div class="setting-row" id="restore-demos-row" ${this.fs.hasDismissedDemoRoots() ? '' : 'hidden'}>
+            <div class="setting-row">
               <div>
-                <div class="setting-label">Demo folders removed</div>
-                <div class="setting-help">Bring back Sample Library &amp; USB Drive (Demo) in the sidebar.</div>
+                <div class="setting-label">Show demo folders</div>
+                <div class="setting-help">Toggle Sample Library &amp; USB Drive (Demo) in the navigation pane.</div>
               </div>
-              <button type="button" class="pill-btn" id="settings-restore-demos-btn">Restore Demos</button>
+              <label class="switch">
+                <input type="checkbox" id="toggle-show-demos" ${this.fs.hasAnyDemoRoot() ? 'checked' : ''} />
+                <span class="switch-track"></span>
+              </label>
             </div>
           </section>
         </div>
@@ -1488,8 +1512,8 @@ class PwaViewerApp {
     this.modalRootEl.querySelector('#toggle-show-hidden').addEventListener('change', (e) => {
       this.updateSettings({ showHiddenFiles: e.target.checked });
     });
-    this.modalRootEl.querySelector('#settings-restore-demos-btn')?.addEventListener('click', () => {
-      this.restoreDemos();
+    this.modalRootEl.querySelector('#toggle-show-demos').addEventListener('change', (e) => {
+      this.setDemosVisible(e.target.checked);
     });
   }
 
@@ -1522,6 +1546,8 @@ class PwaViewerApp {
     if (showFilesEl) showFilesEl.checked = Boolean(s.showFilenames);
     const showHiddenEl = this.modalRootEl.querySelector('#toggle-show-hidden');
     if (showHiddenEl) showHiddenEl.checked = Boolean(s.showHiddenFiles);
+    const showDemosEl = this.modalRootEl.querySelector('#toggle-show-demos');
+    if (showDemosEl) showDemosEl.checked = this.fs.hasAnyDemoRoot();
     const densityEl = this.modalRootEl.querySelector('#setting-grid-density');
     if (densityEl) densityEl.value = s.gridDensity;
 
@@ -1553,8 +1579,8 @@ class PwaViewerApp {
         this.getFolderDisplayLabel(s.defaultStartupFolder?.rootId, s.defaultStartupFolder?.path);
     }
 
-    const restoreRow = this.modalRootEl.querySelector('#restore-demos-row');
-    if (restoreRow) restoreRow.hidden = !this.fs.hasDismissedDemoRoots();
+    const setCurrBtn = this.modalRootEl.querySelector('#set-current-startup-btn');
+    if (setCurrBtn) setCurrBtn.disabled = !this.currentRootId;
   }
 }
 

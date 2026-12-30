@@ -344,8 +344,24 @@ export class FileSystemManager {
     return this.dismissedDemoIds.size > 0;
   }
 
+  hasAnyDemoRoot() {
+    return this.roots.some((r) => r.source === 'demo');
+  }
+
+  setDemoRootsVisible(visible) {
+    if (visible) {
+      return this.restoreDemoRoots();
+    }
+    const demoIds = createDemoRoots().map((d) => d.id);
+    this.roots = this.roots.filter((r) => r.source !== 'demo');
+    for (const id of demoIds) {
+      this.dismissedDemoIds.add(id);
+    }
+    saveDismissedDemoRoots(this.dismissedDemoIds);
+    return [];
+  }
+
   restoreDemoRoots() {
-    if (!this.dismissedDemoIds.size) return [];
     const freshDemos = createDemoRoots();
     const restored = freshDemos.filter((demo) => !this.roots.some((r) => r.id === demo.id));
     if (restored.length) {
