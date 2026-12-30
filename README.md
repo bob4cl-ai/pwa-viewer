@@ -1,6 +1,6 @@
 # PWA Viewer
 
-A fast, offline-first **Progressive Web App (PWA)** gallery for managing and viewing image files (`png`, `jpg`, `jpeg`, `bmp`, `gif` including animated GIFs, `webp`, `avif`, `svg`, `ico`, `tiff`) across local folders and mounted removable drives (USB / SD cards), designed for **phone, tablet, and desktop / Chromebook**.
+A fast, offline-first, **strictly read-only Progressive Web App (PWA)** gallery for browsing and viewing image files (`png`, `jpg`, `jpeg`, `bmp`, `gif` including animated GIFs, `webp`, `avif`, `svg`, `ico`, `tiff`) across local folders and mounted removable drives (USB / SD cards), designed for **phone, tablet, and desktop / Chromebook**. It never edits, moves, renames, or deletes files.
 
 ## Features
 

@@ -359,7 +359,7 @@ class PwaViewerApp {
             <img src="./icons/icon-192.png" alt="" class="brand-logo" />
             <div>
               <div class="brand-title">PWA Viewer</div>
-              <span class="brand-sub">Local &amp; Drive Gallery</span>
+              <span class="brand-sub">Read-Only Gallery</span>
             </div>
           </div>
           <button type="button" class="icon-btn" id="sidebar-close-mobile-btn" aria-label="Close navigation drawer" title="Close sidebar">
@@ -546,7 +546,7 @@ class PwaViewerApp {
               </button>
               ${
                 root.source !== 'demo'
-                  ? `<button type="button" class="drive-remove-btn" data-unmount-root="${escapeHtml(root.id)}" title="Unmount ${escapeHtml(root.name)}" aria-label="Unmount ${escapeHtml(root.name)}">${icons.trash(14)}</button>`
+                  ? `<button type="button" class="drive-remove-btn" data-unmount-root="${escapeHtml(root.id)}" title="Remove shortcut from sidebar (files on disk are untouched)" aria-label="Remove ${escapeHtml(root.name)} from sidebar">${icons.close(14)}</button>`
                   : ''
               }
             </div>
@@ -730,11 +730,15 @@ class PwaViewerApp {
       host.innerHTML = `
         <div class="state-card">
           <div class="state-icon">${needsPerm ? icons.folder(24) : icons.usb(24)}</div>
-          <h1 class="state-title">${needsPerm ? 'Folder Access Needed' : 'Drive Unavailable'}</h1>
-          <p class="state-desc">${escapeHtml(this.currentError.message)}</p>
+          <h1 class="state-title">${needsPerm ? 'Read-Only Folder Access' : 'Drive Unavailable'}</h1>
+          <p class="state-desc">${escapeHtml(this.currentError.message)}${
+            needsPerm
+              ? ' PWA Viewer is strictly read-only (it never edits or deletes files). Select "Allow on every visit" when Chrome prompts—or install PWA Viewer as an app—so access persists across sessions.'
+              : ''
+          }</p>
           <div class="inline-row">
             <button type="button" class="pill-btn pill-btn--accent" id="retry-permission-btn">
-              ${needsPerm ? 'Grant Access' : 'Retry'}
+              ${needsPerm ? 'Allow Read Access' : 'Retry'}
             </button>
             <button type="button" class="pill-btn" id="fallback-demo-btn">Open Sample Library</button>
           </div>
