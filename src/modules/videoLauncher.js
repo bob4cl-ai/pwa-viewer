@@ -7,13 +7,15 @@
  * native players, or other installed PWAs via URL / custom protocol scheme).
  */
 
+const WEB_SHARE_VIDEO_EXTS = new Set(['mp4', 'm4v', 'webm', 'ogv', 'ogm', 'mpeg', 'mpg']);
+
 export const BUILTIN_VIDEO_APPS = [
   {
     id: 'system-chooser',
     name: 'System App Chooser (Share Sheet)',
     category: 'OS & Installed PWAs',
     description:
-      'Opens your device app chooser to launch the video in any installed compatible video app or PWA.',
+      'Recommended for local & USB files on Android/ChromeOS — hands the real video file to VLC, MX, or installed PWAs.',
     mode: 'web-share',
     builtin: true,
   },
@@ -22,7 +24,7 @@ export const BUILTIN_VIDEO_APPS = [
     name: 'OS Default Video Handler',
     category: 'System',
     description:
-      'Hands the video file off to your OS/ChromeOS Gallery or default media player.',
+      'Opens the video in a browser/OS media tab or hands it off to your default player.',
     mode: 'blob-tab',
     builtin: true,
   },
@@ -30,29 +32,52 @@ export const BUILTIN_VIDEO_APPS = [
     id: 'vlc-protocol',
     name: 'VLC Media Player',
     category: 'Installed App',
-    description: 'Launches via vlc:// protocol handler if VLC is registered on this device.',
+    description:
+      'Uses OS file handoff for local/USB videos (since VLC cannot read browser blob: URLs) and vlc:// for network streams.',
     mode: 'protocol',
-    urlTemplate: 'vlc://{url}',
+    urlTemplate: 'vlc://{rawUrl}',
     builtin: true,
   },
   {
     id: 'mpv-protocol',
     name: 'mpv / IINA Player',
     category: 'Installed App',
-    description: 'Launches via mpv:// custom URL scheme if registered on desktop/Chromebook.',
+    description:
+      'Uses OS file handoff for local/USB videos and mpv:// custom scheme for HTTP/HTTPS streams.',
     mode: 'protocol',
-    urlTemplate: 'mpv://{url}',
+    urlTemplate: 'mpv://{rawUrl}',
     builtin: true,
   },
   {
     id: 'android-mx',
     name: 'Android Video Intent (MX / Nova / VLC)',
     category: 'Android App',
-    description: 'Triggers an Android video intent chooser for installed mobile video apps.',
+    description: 'Shares the real video file to installed Android video players via the OS chooser.',
     mode: 'android-intent',
     builtin: true,
   },
 ];
+
+function prepareShareableFile(fileObj, item) {
+  if (!fileObj) return null;
+  // Ensure a clean standard video MIME type when OS/filesystem returns empty MIME
+  const desiredMime =
+    fileObj.type && fileObj.type.startsWith('video/')
+      ? fileObj.type
+      : item.ext === 'm4v'
+        ? 'video/mp4'
+        : item.mime || 'video/mp4';
+
+  if (fileObj.type === desiredMime) return fileObj;
+  try {
+    return new File([fileObj], fileObj.name || item.name, {
+      type: desiredMime,
+      lastModified: fileObj.lastModified || item.lastModified || Date.now(),
+    });
+  } catch {
+    return fileObj;
+  }
+}
 
 export class VideoLauncher {
   constructor() {
@@ -94,6 +119,35 @@ export class VideoLauncher {
     return all.find((a) => a.id === selectedId) || BUILTIN_VIDEO_APPS[0];
   }
 
+  async _tryWebShareFile(fileObj, item, app) {
+    if (!fileObj || !navigator.share || !navigator.canShare) {
+      return { supported: false };
+    }
+    const shareFile = prepareShareableFile(fileObj, item);
+    if (!shareFile) return { supported: false };
+
+    try {
+      // Pass ONLY { files } (no extra title/text) so video players like VLC receive a pure single media file
+      if (!navigator.canShare({ files: [shareFile] })) {
+        return {
+          supported: false,
+          unsupportedExt: !WEB_SHARE_VIDEO_EXTS.has((item.ext || '').toLowerCase()),
+        };
+      }
+      await navigator.share({ files: [shareFile] });
+      return { launched: true, app, method: 'web-share' };
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return { cancelled: true, app };
+      }
+      return {
+        supported: false,
+        errorName: err?.name || 'Error',
+        errorMessage: err?.message || '',
+      };
+    }
+  }
+
   /**
    * Launches a video item via the configured external viewer.
    * Returns a structured status object so the UI can show clean feedback or a handoff dialog.
@@ -101,53 +155,82 @@ export class VideoLauncher {
   async launchVideo(item, fileSystem, settings) {
     const app = this.getSelectedApp(settings.externalVideoAppId, settings.customVideoApps);
 
-    // Demo placeholder videos don't carry a 50MB real MP4 stream in-repo;
-    // still demonstrate the exact external launch flow transparently.
-    let fileObj = null;
-    let fileUrl = null;
-    try {
-      fileObj = await fileSystem.getFileObject(item);
-      fileUrl = await fileSystem.getFileUrl(item);
-    } catch {
-      // handled below
+    // Never send demo placeholder videos (which only bundle a poster image) to VLC or OS share!
+    if (item.isDemoVideo) {
+      return {
+        needsHandoffDialog: true,
+        app,
+        item,
+        fileUrl: null,
+        reason: `"${item.name}" is a built-in demo entry (poster preview only, no video stream). Mount a real local folder or USB drive from the sidebar to play your own video files in "${app.name}".`,
+      };
     }
 
-    // Mode 1: Web Share API with files (opens native Android/ChromeOS/Desktop app & PWA picker)
-    if (app.mode === 'web-share') {
-      if (fileObj && navigator.share && navigator.canShare) {
-        try {
-          if (navigator.canShare({ files: [fileObj] })) {
-            await navigator.share({
-              title: item.name,
-              files: [fileObj],
-            });
-            return { launched: true, app, method: 'web-share' };
-          }
-        } catch (err) {
-          if (err && err.name === 'AbortError') {
-            return { cancelled: true, app };
-          }
-        }
+    // Use cached File synchronously if available so navigator.share keeps user-gesture activation
+    let fileObj = item.fileObj || null;
+    if (!fileObj) {
+      try {
+        fileObj = await fileSystem.getFileObject(item);
+      } catch {
+        fileObj = null;
       }
-      // Graceful fallback dialog when browser does not expose file-level Web Share
+    }
+
+    let fileUrl = null;
+    try {
+      fileUrl = await fileSystem.getFileUrl(item);
+    } catch {
+      fileUrl = null;
+    }
+
+    const isLocalBlob = !fileUrl || fileUrl.startsWith('blob:');
+
+    // Mode 1 & 3: Web Share API / Android Video Intent (hands real file bytes to VLC, MX, installed PWAs)
+    if (app.mode === 'web-share' || app.mode === 'android-intent') {
+      const shareRes = await this._tryWebShareFile(fileObj, item, app);
+      if (shareRes.launched || shareRes.cancelled) return shareRes;
+
+      const reason = shareRes.unsupportedExt
+        ? `Chrome's OS Share Sheet only permits direct file handoff for MP4, M4V, WebM, OGV, and MPEG videos (not .${(item.ext || '').toUpperCase()}). Save/open the file below to play it in VLC or your external player.`
+        : shareRes.errorName === 'InvalidStateError'
+          ? 'Another share request is already active. Finish or dismiss the current share sheet before opening another video.'
+          : 'This browser does not allow direct OS file sharing for this video. Use "Open in New Tab" or "Save & Open in External App" below.';
+
       return {
         needsHandoffDialog: true,
         app,
         item,
         fileUrl,
-        reason: item.isDemoVideo
-          ? `Demo video "${item.name}" is configured to launch in "${app.name}". Mount a local folder or USB drive to hand off your real video files to an external player or installed PWA.`
-          : 'This desktop browser does not expose file-level OS Share Sheet handoff directly. Open or save the video below to play it in your external app, or configure a protocol / PWA launcher in Settings.',
+        reason,
       };
     }
 
-    // Mode 2: Custom Protocol (vlc://, mpv://, etc.) or External PWA URL
+    // Mode 2: Custom Protocol (vlc://, mpv://) or External PWA URL
     if ((app.mode === 'protocol' || app.mode === 'pwa-url') && app.urlTemplate) {
-      const encodedUrl = encodeURIComponent(fileUrl || item.name);
+      // CRITICAL: Native players like VLC & external PWAs CANNOT read browser-internal blob: URLs!
+      // Sending vlc://blob:... causes VLC to fail with "file cannot be played" / "multiple media cannot be played".
+      if (isLocalBlob) {
+        const shareRes = await this._tryWebShareFile(fileObj, item, app);
+        if (shareRes.launched || shareRes.cancelled) return shareRes;
+
+        const reason = shareRes.unsupportedExt
+          ? `Native apps like ${app.name} cannot open browser-sandboxed local blob: links via ${app.urlTemplate.split('://')[0]}://, and Chrome's Share Sheet restricts .${(item.ext || '').toUpperCase()} files. Use "Save / Open in External App" below or open the file from your device Files app in ${app.name}.`
+          : `External apps like ${app.name} cannot directly read browser-sandboxed local blob: URLs via custom URL schemes (only HTTP/HTTPS streams work with ${app.urlTemplate.split('://')[0]}://). Use "Save / Hand Off to OS" below or switch to System App Chooser on Android/ChromeOS.`;
+
+        return {
+          needsHandoffDialog: true,
+          app,
+          item,
+          fileUrl,
+          reason,
+        };
+      }
+
+      const encodedUrl = encodeURIComponent(fileUrl);
       const encodedName = encodeURIComponent(item.name);
       const targetUrl = app.urlTemplate
+        .replace('{rawUrl}', fileUrl)
         .replace('{url}', encodedUrl)
-        .replace('{rawUrl}', fileUrl || '')
         .replace('{name}', encodedName);
 
       if (app.mode === 'pwa-url') {
@@ -163,7 +246,6 @@ export class VideoLauncher {
         };
       }
 
-      // Protocol handler launch via hidden anchor
       const a = document.createElement('a');
       a.href = targetUrl;
       a.rel = 'noopener';
@@ -178,28 +260,8 @@ export class VideoLauncher {
       };
     }
 
-    // Mode 3: Android Intent
-    if (app.mode === 'android-intent') {
-      if (fileObj && navigator.share && navigator.canShare && navigator.canShare({ files: [fileObj] })) {
-        try {
-          await navigator.share({ title: item.name, files: [fileObj] });
-          return { launched: true, app, method: 'web-share' };
-        } catch (err) {
-          if (err && err.name === 'AbortError') return { cancelled: true, app };
-        }
-      }
-      return {
-        needsHandoffDialog: true,
-        app,
-        item,
-        fileUrl,
-        reason:
-          'Android video intents require an Android browser context. You can open or save the file to launch your external player.',
-      };
-    }
-
-    // Mode 4: OS Default Handler (open blob in new tab / handoff)
-    if (fileUrl && !item.isDemoVideo) {
+    // Mode 4: OS Default Handler (open playable blob in new tab)
+    if (fileUrl) {
       const win = window.open(fileUrl, '_blank', 'noopener,noreferrer');
       if (win) {
         return { launched: true, app, method: 'blob-tab' };
@@ -211,9 +273,7 @@ export class VideoLauncher {
       app,
       item,
       fileUrl,
-      reason: item.isDemoVideo
-        ? `Demo video "${item.name}" is ready to hand off to "${app.name}". Mount a local folder or USB drive to launch your real video files externally.`
-        : `Ready to hand "${item.name}" off to "${app.name}".`,
+      reason: `Ready to hand "${item.name}" off to "${app.name}".`,
     };
   }
 }

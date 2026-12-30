@@ -616,8 +616,9 @@ export class FileSystemManager {
           if (kind === 'unsupported') continue;
           let size = 0;
           let lastModified = 0;
+          let fileObj = null;
           try {
-            const fileObj = await entry.getFile();
+            fileObj = await entry.getFile();
             size = fileObj.size;
             lastModified = fileObj.lastModified;
           } catch {
@@ -639,7 +640,7 @@ export class FileSystemManager {
             duration: null,
             animated: ext === 'gif',
             handle: entry,
-            fileObj: null,
+            fileObj,
             staticUrl: null,
           });
         }

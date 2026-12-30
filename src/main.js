@@ -998,13 +998,21 @@ class PwaViewerApp {
   // EXTERNAL VIDEO LAUNCHER FLOW
   // =========================================================================
   async _handleVideoClick(item) {
-    const result = await this.videoLauncher.launchVideo(item, this.fs, this.settings);
-    if (result.cancelled) return;
-    if (result.launched && !result.needsHandoffDialog) {
-      this.showToast(`Opened "${item.name}" in ${result.app.name}`);
-      return;
+    if (this._videoLaunchBusy) return;
+    this._videoLaunchBusy = true;
+    try {
+      const result = await this.videoLauncher.launchVideo(item, this.fs, this.settings);
+      if (result.cancelled) return;
+      if (result.launched && !result.needsHandoffDialog) {
+        this.showToast(`Sent "${item.name}" to ${result.app.name}`);
+        return;
+      }
+      this.openVideoHandoffDialog(result);
+    } finally {
+      setTimeout(() => {
+        this._videoLaunchBusy = false;
+      }, 400);
     }
-    this.openVideoHandoffDialog(result);
   }
 
   openVideoHandoffDialog(result) {
